@@ -7,6 +7,7 @@ import {
   Plus,
   ShieldCheck,
   ShieldOff,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { SessionSummary } from '../types';
 
@@ -21,6 +22,8 @@ interface SidebarProps {
   onSelectSession: (session: SessionSummary) => void;
   memoryCount: number;
   onOpenMemory: () => void;
+  hasApiKey: boolean;
+  onOpenSettings: () => void;
   requireApproval: boolean;
   onToggleApproval: () => void;
   mode: 'live' | 'demo';
@@ -48,6 +51,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectSession,
   memoryCount,
   onOpenMemory,
+  hasApiKey,
+  onOpenSettings,
   requireApproval,
   onToggleApproval,
   mode,
@@ -167,6 +172,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Bottom Controls */}
       <div className="p-2.5 border-t border-[#E5E2D9] space-y-1.5">
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-[7px] hover:bg-[#E7E4DA] text-[12px] text-[#6B6860] hover:text-[#1F1E1D] transition-colors cursor-pointer"
+        >
+          <span className="inline-flex items-center gap-2">
+            <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={1.5} />
+            <span>API 与模型设置</span>
+          </span>
+          <span className={`text-[11px] ${hasApiKey ? 'text-[#3D7A52]' : 'text-[#D97757]'}`}>
+            {hasApiKey ? '已配 Key' : '去配置'}
+          </span>
+        </button>
+
         <button
           type="button"
           onClick={onOpenMemory}

@@ -40,10 +40,11 @@ import {
   DEMO_TIMELINE,
   DEMO_WORKSPACES,
 } from './demoData';
-import { MarkdownEditorial } from './components/MarkdownEditorial';
+import { extractLatestHtmlBlock, MarkdownEditorial } from './components/MarkdownEditorial';
 import { MemoryModal } from './components/MemoryModal';
 import { ModelSwitcher } from './components/ModelSwitcher';
-import { RightPanel, RightTab } from './components/RightPanel';
+import { HtmlPreviewState, RightPanel, RightTab } from './components/RightPanel';
+import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import {
   ApprovalBar,
@@ -91,9 +92,18 @@ export default function App() {
   const [terminalLogs, setTerminalLogs] = useState<TerminalEntry[]>(DEMO_TERMINAL);
   const [memories, setMemories] = useState<MemoryItem[]>(DEMO_MEMORIES);
   const [memoryModalOpen, setMemoryModalOpen] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [models, setModels] = useState<string[]>(DEMO_MODELS);
   const [todos, setTodos] = useState<TodoItem[]>([]);
   const [todoExpanded, setTodoExpanded] = useState(false);
+  const [htmlPreview, setHtmlPreview] = useState<HtmlPreviewState | null>(null);
+
+  const openHtmlPreview = useCallback((html: string, title: string, sourcePath?: string) => {
+    setHtmlPreview({ html, title, sourcePath, updatedAt: Date.now() });
+    setRightOpen(true);
+    setRightTab('preview');
+    setRightWidth((prev) => Math.max(prev, 480));
+  }, []);
 
   const [input, setInput] = useState('');
   const [compacting, setCompacting] = useState(false);
@@ -102,6 +112,8 @@ export default function App() {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const thinkingStartedAtRef = useRef<number>(Date.now());
   const eventSourceRef = useRef<EventSource | null>(null);
+  const cwdRef = useRef<string>(state.cwd);
+  cwdRef.current = state.cwd;
   const resizingRef = useRef<{ active: boolean; startX: number; startW: number }>({
     active: false,
     startX: 0,
@@ -275,6 +287,15 @@ export default function App() {
         if (msg?.role === 'assistant') {
           const stopReason = typeof msg.stopReason === 'string' ? msg.stopReason : undefined;
           const errorMessage = typeof msg.errorMessage === 'string' ? msg.errorMessage : undefined;
+          const blocks = Array.isArray(msg.content) ? (msg.content as Array<{ type?: string; text?: string }>) : [];
+          const fullText = blocks
+            .filter((b) => b.type === 'text' && b.text)
+            .map((b) => b.text)
+            .join('');
+          const detectedHtml = extractLatestHtmlBlock(fullText);
+          if (detectedHtml) {
+            openHtmlPreview(detectedHtml, 'HTML 实时预览');
+          }
           setTimeline((prev) => {
             const copy = [...prev];
             const last = copy[copy.length - 1];
@@ -409,6 +430,20 @@ export default function App() {
         if (toolName === 'edit' || toolName === 'write' || toolName.startsWith('memory_')) {
           refreshAuxiliaryPanels();
         }
+        if ((toolName === 'write' || toolName === 'edit') && !isError) {
+          const writtenPath = typeof details?.path === 'string' ? details.path : '';
+          if (/\.(html?|htm)$/i.test(writtenPath)) {
+            const normCwd = cwdRef.current.replace(/\\/g, '/').replace(/\/+$/, '');
+            const normWritten = writtenPath.replace(/\\/g, '/');
+            const relPath = normWritten.toLowerCase().startsWith(normCwd.toLowerCase() + '/')
+              ? normWritten.slice(normCwd.length + 1)
+              : normWritten;
+            const title = relPath.split('/').pop() || 'HTML 预览';
+            fetchFileContent(relPath)
+              .then((fileRes) => openHtmlPreview(fileRes.content, title, relPath))
+              .catch(() => {});
+          }
+        }
         return;
       }
 
@@ -498,8 +533,17 @@ export default function App() {
 
       if (type === 'model_changed') {
         const nextModel = String(ev.model || '');
+        const nextBaseUrl = typeof ev.baseUrl === 'string' ? ev.baseUrl : undefined;
+        const nextHasKey = typeof ev.hasApiKey === 'boolean' ? ev.hasApiKey : undefined;
+        const nextSearch = typeof ev.webSearchEnabled === 'boolean' ? ev.webSearchEnabled : undefined;
         if (nextModel) {
-          setState((prev) => ({ ...prev, model: nextModel }));
+          setState((prev) => ({
+            ...prev,
+            model: nextModel,
+            baseUrl: nextBaseUrl ?? prev.baseUrl,
+            hasApiKey: nextHasKey ?? prev.hasApiKey,
+            webSearchEnabled: nextSearch ?? prev.webSearchEnabled,
+          }));
           setModels((prev) => (prev.includes(nextModel) ? prev : [nextModel, ...prev]));
         }
         return;
@@ -513,7 +557,7 @@ export default function App() {
         refreshAuxiliaryPanels();
       }
     },
-    [refreshAuxiliaryPanels]
+    [openHtmlPreview, refreshAuxiliaryPanels]
   );
 
   // Interactive Demo Mode simulator
@@ -666,9 +710,19 @@ export default function App() {
       return;
     }
     try {
-      const updated = await switchModelApi(trimmed);
-      setState((prev) => ({ ...prev, model: updated.model, provider: updated.provider }));
-      setModels((prev) => (prev.includes(updated.model) ? prev : [updated.model, ...prev]));
+      const updated = await switchModelApi({ model: trimmed });
+      setState((prev) => ({
+        ...prev,
+        model: updated.model,
+        provider: updated.provider,
+        baseUrl: updated.baseUrl,
+        hasApiKey: updated.hasApiKey,
+      }));
+      if (updated.models?.length > 0) {
+        setModels(updated.models);
+      } else {
+        setModels((prev) => (prev.includes(updated.model) ? prev : [updated.model, ...prev]));
+      }
       setTimeline((prev) => [
         ...prev,
         {
@@ -691,6 +745,54 @@ export default function App() {
         },
       ]);
     }
+  };
+
+  const handleSaveSettings = async (payload: {
+    baseUrl: string;
+    apiKey: string;
+    model: string;
+    tavilyApiKey: string;
+  }): Promise<string[]> => {
+    if (mode === 'demo') {
+      setState((prev) => ({
+        ...prev,
+        baseUrl: payload.baseUrl || prev.baseUrl,
+        model: payload.model || prev.model,
+        hasApiKey: Boolean(payload.apiKey) || prev.hasApiKey,
+        webSearchEnabled: Boolean(payload.tavilyApiKey) || prev.webSearchEnabled,
+      }));
+      if (payload.model) {
+        setModels((prev) => (prev.includes(payload.model) ? prev : [payload.model, ...prev]));
+      }
+      return models;
+    }
+    const updated = await switchModelApi({
+      baseUrl: payload.baseUrl || undefined,
+      apiKey: payload.apiKey || undefined,
+      model: payload.model || undefined,
+      tavilyApiKey: payload.tavilyApiKey || undefined,
+    });
+    setState((prev) => ({
+      ...prev,
+      model: updated.model,
+      provider: updated.provider,
+      baseUrl: updated.baseUrl,
+      hasApiKey: updated.hasApiKey,
+      webSearchEnabled: updated.webSearchEnabled,
+    }));
+    const nextModels = updated.models?.length > 0 ? updated.models : [updated.model];
+    setModels(nextModels);
+    setTimeline((prev) => [
+      ...prev,
+      {
+        id: `cfg-${Date.now()}`,
+        kind: 'system_note',
+        badge: 'API 配置已更新',
+        text: `模型=${updated.model} · 接口=${updated.baseUrl}${updated.webSearchEnabled ? ' · web_search 已启用' : ''}`,
+        tone: 'neutral',
+      },
+    ]);
+    return nextModels;
   };
 
   const handleQuestionAnswer = async (questionId: string, answer: string) => {
@@ -871,6 +973,8 @@ export default function App() {
         onSelectSession={handleSelectSession}
         memoryCount={memories.length}
         onOpenMemory={() => setMemoryModalOpen(true)}
+        hasApiKey={Boolean(state.hasApiKey)}
+        onOpenSettings={() => setSettingsModalOpen(true)}
         requireApproval={state.requireApproval}
         onToggleApproval={handleToggleApproval}
         mode={mode}
@@ -920,6 +1024,7 @@ export default function App() {
                 models={models}
                 onSelectModel={handleSwitchModel}
                 onRefreshModels={refreshModels}
+                onOpenSettings={() => setSettingsModalOpen(true)}
                 align="bottom"
               />
             </div>
@@ -969,8 +1074,8 @@ export default function App() {
             {timeline.map((item) => {
               if (item.kind === 'user') {
                 return (
-                  <div key={item.id} className="pt-2">
-                    <div className="inline-block max-w-full rounded-[10px] bg-[#F0EEE6] border border-[#E5E2D9] px-4 py-2.5 text-[14px] leading-relaxed text-[#1F1E1D] whitespace-pre-wrap">
+                  <div key={item.id} className="pt-2 flex justify-end">
+                    <div className="max-w-[82%] rounded-[12px] bg-[#F0EEE6] border border-[#E5E2D9] px-4 py-2.5 text-[14px] leading-relaxed text-[#1F1E1D] whitespace-pre-wrap text-left">
                       {item.text}
                     </div>
                   </div>
@@ -1006,7 +1111,9 @@ export default function App() {
               if (item.kind === 'assistant') {
                 return (
                   <div key={item.id} className="py-1">
-                    {item.text && <MarkdownEditorial text={item.text} />}
+                    {item.text && (
+                      <MarkdownEditorial text={item.text} onPreviewHtml={openHtmlPreview} />
+                    )}
                     {item.errorMessage && (
                       <div className="mt-2 px-3 py-2 rounded-[8px] border border-[#E8C5C1] bg-[#FCE8E6]/60 text-[12.5px] text-[#8C2D25] font-mono">
                         [error] {item.errorMessage}
@@ -1099,6 +1206,7 @@ export default function App() {
                   models={models}
                   onSelectModel={handleSwitchModel}
                   onRefreshModels={refreshModels}
+                  onOpenSettings={() => setSettingsModalOpen(true)}
                   align="top"
                 />
 
@@ -1167,6 +1275,8 @@ export default function App() {
           resizingRef.current = { active: true, startX: e.clientX, startW: rightWidth };
           document.body.style.cursor = 'col-resize';
         }}
+        htmlPreview={htmlPreview}
+        onOpenHtmlPreview={openHtmlPreview}
         diffs={diffs}
         onRefreshDiff={refreshAuxiliaryPanels}
         fileTree={fileTree}
@@ -1183,6 +1293,20 @@ export default function App() {
         memories={memories}
         projectDir={`${state.cwd}\\.pi\\memory`}
         sharedDir={state.sharedMemoryDir}
+      />
+
+      {/* API & Model Settings Modal */}
+      <SettingsModal
+        open={settingsModalOpen}
+        onClose={() => setSettingsModalOpen(false)}
+        currentModel={state.model}
+        currentBaseUrl={state.baseUrl || ''}
+        hasApiKey={Boolean(state.hasApiKey)}
+        webSearchEnabled={Boolean(state.webSearchEnabled)}
+        configFile={state.configFile}
+        models={models}
+        mode={mode}
+        onSave={handleSaveSettings}
       />
     </div>
   );

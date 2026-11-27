@@ -16,6 +16,7 @@ import com.pi.ai.stream.StreamFunction;
 import com.pi.ai.util.ContextOverflow;
 import com.pi.ai.util.PiJson;
 import com.pi.coding.core.Extension;
+import com.pi.coding.core.PiConfig;
 import com.pi.coding.core.SkillLoader;
 import com.pi.coding.core.SystemPromptBuilder;
 import com.pi.coding.memory.MarkdownMemoryStore;
@@ -59,6 +60,8 @@ public final class AgentSession {
     private final TodoWriteTool.TodoStore todoStore = new TodoWriteTool.TodoStore();
     private final AskUserTool askUserTool = new AskUserTool();
     private volatile String apiKey;
+    private volatile WebSearchTool.SearchConfig searchConfig;
+    private volatile PiConfig configStore;
     private volatile RecoveryConfig recoveryConfig;
     private volatile boolean overflowRecoveryAttempted = false;
     private final LoopGuard loopGuard = new LoopGuard();
@@ -113,6 +116,7 @@ public final class AgentSession {
         this.customAppendPrompt = customAppendPrompt;
         this.recoveryConfig = recoveryConfig == null ? RecoveryConfig.defaults() : recoveryConfig;
         this.memoryStore = memoryStore == null ? new MarkdownMemoryStore(this.cwd, null) : memoryStore;
+        this.searchConfig = WebSearchTool.SearchConfig.fromEnvironment();
 
         if (this.streamFn instanceof OpenAiCompletionsClient client) {
             client.onRetry(ev -> emit(new AgentSessionEvent.AutoRetryStart(
@@ -123,9 +127,15 @@ public final class AgentSession {
         this.agent = new Agent(model, streamFn);
         this.agent.setApiKeyResolver(provider -> this.apiKey);
 
-        WebSearchTool.SearchConfig searchConfig = WebSearchTool.SearchConfig.fromEnvironment();
+        rebuildToolsAndSystemPrompt();
+        wireSessionHooks();
+        restoreFromSessionManager();
+        this.agent.subscribe(this::onAgentEvent);
+    }
+
+    private synchronized void rebuildToolsAndSystemPrompt() {
         List<AgentTool> allTools = new ArrayList<>(CodingTools.createCodingTools(
-                this.cwd, this.memoryStore, this.todoStore, this.askUserTool, searchConfig
+                this.cwd, this.memoryStore, this.todoStore, this.askUserTool, this.searchConfig
         ));
         StringBuilder extPrompt = new StringBuilder();
         if (this.customAppendPrompt != null && !this.customAppendPrompt.isBlank()) {
@@ -140,13 +150,8 @@ public final class AgentSession {
             }
         }
         this.agent.setTools(allTools);
-
         String systemPrompt = SystemPromptBuilder.build(this.cwd, allTools, this.skills, extPrompt.toString(), this.memoryStore);
         this.agent.setSystemPrompt(systemPrompt);
-
-        wireSessionHooks();
-        restoreFromSessionManager();
-        this.agent.subscribe(this::onAgentEvent);
     }
 
     public MemoryStore memoryStore() {
@@ -159,6 +164,19 @@ public final class AgentSession {
 
     public void setUserQuestionHandler(AskUserTool.UserQuestionHandler handler) {
         this.askUserTool.setHandler(handler);
+    }
+
+    public void setConfigStore(PiConfig configStore) {
+        this.configStore = configStore;
+    }
+
+    public void setSearchConfig(WebSearchTool.SearchConfig searchConfig) {
+        this.searchConfig = searchConfig;
+        rebuildToolsAndSystemPrompt();
+    }
+
+    public boolean hasWebSearch() {
+        return searchConfig != null;
     }
 
     public RecoveryConfig recoveryConfig() {
@@ -408,6 +426,19 @@ public final class AgentSession {
     }
 
     public synchronized Model switchModel(String provider, String modelId, String baseUrl, String newApiKey) {
+        return updateConnectionSettings(provider, modelId, baseUrl, newApiKey, null);
+    }
+
+    /**
+     * Hot-updates model/provider/baseUrl/apiKey/tavilyApiKey and persists to local PiConfig (~/.pi/config.json) when wired.
+     */
+    public synchronized Model updateConnectionSettings(
+            String provider,
+            String modelId,
+            String baseUrl,
+            String newApiKey,
+            String tavilyApiKey
+    ) {
         if (modelId == null || modelId.isBlank()) {
             throw new IllegalArgumentException("Model id must not be blank");
         }
@@ -416,6 +447,12 @@ public final class AgentSession {
         String nextBaseUrl = (baseUrl == null || baseUrl.isBlank()) ? cur.baseUrl() : baseUrl.trim();
         if (newApiKey != null && !newApiKey.isBlank()) {
             this.apiKey = newApiKey.trim();
+        }
+        if (tavilyApiKey != null && !tavilyApiKey.isBlank()) {
+            this.searchConfig = new WebSearchTool.SearchConfig(
+                    WebSearchTool.Backend.TAVILY, tavilyApiKey.trim(), "https://api.tavily.com/search"
+            );
+            rebuildToolsAndSystemPrompt();
         }
         Model next = new Model(
                 modelId.trim(),
@@ -428,6 +465,16 @@ public final class AgentSession {
                 cur.maxTokens()
         );
         setModel(next);
+        if (configStore != null) {
+            PiConfig.Data merged = configStore.load().mergedWith(
+                    nextProvider,
+                    nextBaseUrl,
+                    this.apiKey,
+                    next.id(),
+                    tavilyApiKey
+            );
+            configStore.save(merged);
+        }
         return next;
     }
 
@@ -483,6 +530,10 @@ public final class AgentSession {
         sessionManager.appendThinkingLevelChange(level.wireValue());
     }
 
+    public boolean hasApiKey() {
+        return apiKey != null && !apiKey.isBlank();
+    }
+
     public Map<String, Object> stateSnapshot() {
         Map<String, Object> state = new LinkedHashMap<>();
         state.put("sessionId", sessionManager.sessionId());
@@ -492,6 +543,10 @@ public final class AgentSession {
         state.put("model", agent.model().id());
         state.put("provider", agent.model().provider());
         state.put("baseUrl", agent.model().baseUrl());
+        state.put("hasApiKey", hasApiKey());
+        state.put("webSearchEnabled", hasWebSearch());
+        state.put("searchBackend", searchConfig == null ? null : searchConfig.backend().name().toLowerCase());
+        state.put("configFile", configStore == null ? null : configStore.filePath().toString());
         state.put("contextWindow", agent.model().contextWindow());
         state.put("estimatedTokens", estimatedTokens());
         state.put("thinkingLevel", agent.thinkingLevel().wireValue());

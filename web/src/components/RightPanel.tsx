@@ -1,6 +1,9 @@
 import React, { useState } from 'react';
 import {
   ChevronRight,
+  Code2,
+  ExternalLink,
+  Eye,
   FileCode2,
   Folder,
   FolderOpen,
@@ -12,7 +15,14 @@ import {
 } from 'lucide-react';
 import { DiffEntry, FileNode, TerminalEntry } from '../types';
 
-export type RightTab = 'diff' | 'files' | 'terminal';
+export type RightTab = 'preview' | 'diff' | 'files' | 'terminal';
+
+export interface HtmlPreviewState {
+  title: string;
+  html: string;
+  sourcePath?: string;
+  updatedAt: number;
+}
 
 interface RightPanelProps {
   open: boolean;
@@ -21,6 +31,8 @@ interface RightPanelProps {
   onChangeTab: (tab: RightTab) => void;
   onCollapse: () => void;
   onStartResize: (e: React.MouseEvent) => void;
+  htmlPreview: HtmlPreviewState | null;
+  onOpenHtmlPreview: (html: string, title: string, sourcePath?: string) => void;
   diffs: DiffEntry[];
   onRefreshDiff: () => void;
   fileTree: FileNode[];
@@ -134,6 +146,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onChangeTab,
   onCollapse,
   onStartResize,
+  htmlPreview,
+  onOpenHtmlPreview,
   diffs,
   onRefreshDiff,
   fileTree,
@@ -142,9 +156,20 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   terminalLogs,
   onClearTerminal,
 }) => {
+  const [previewView, setPreviewView] = useState<'rendered' | 'source'>('rendered');
+
   if (!open) return null;
 
   const tabs: Array<{ id: RightTab; label: string; icon: React.ReactNode; count?: number }> = [
+    ...(htmlPreview
+      ? [
+          {
+            id: 'preview' as const,
+            label: '网页预览',
+            icon: <Eye className="w-3.5 h-3.5" strokeWidth={1.5} />,
+          },
+        ]
+      : []),
     {
       id: 'diff',
       label: 'Diff 变更审查',
@@ -163,6 +188,14 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       count: terminalLogs.length,
     },
   ];
+
+  const openPreviewInNewTab = () => {
+    if (!htmlPreview) return;
+    const blob = new Blob([htmlPreview.html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    window.open(url, '_blank', 'noopener,noreferrer');
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  };
 
   return (
     <section
@@ -216,6 +249,64 @@ export const RightPanel: React.FC<RightPanelProps> = ({
 
       {/* Tab Body */}
       <div className="flex-1 overflow-y-auto select-text">
+        {activeTab === 'preview' && htmlPreview && (
+          <div className="h-full flex flex-col bg-[#FAF9F5]">
+            <div className="px-3 py-2 border-b border-[#E5E2D9] bg-[#F5F4EF] flex items-center justify-between gap-2 shrink-0">
+              <div className="min-w-0">
+                <div className="text-[12px] font-medium text-[#1F1E1D] truncate">
+                  {htmlPreview.title}
+                </div>
+                {htmlPreview.sourcePath && (
+                  <div className="font-mono text-[10.5px] text-[#6B6860] truncate">
+                    {htmlPreview.sourcePath}
+                  </div>
+                )}
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setPreviewView((v) => (v === 'rendered' ? 'source' : 'rendered'))}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-[6px] border border-[#E5E2D9] bg-[#FAF9F5] hover:border-[#D5D1C5] text-[11px] text-[#6B6860] hover:text-[#1F1E1D] cursor-pointer"
+                >
+                  {previewView === 'rendered' ? (
+                    <>
+                      <Code2 className="w-3 h-3" strokeWidth={1.5} />
+                      <span>源码</span>
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="w-3 h-3" strokeWidth={1.5} />
+                      <span>画面</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={openPreviewInNewTab}
+                  title="在新标签页打开"
+                  className="p-1.5 rounded-[6px] border border-[#E5E2D9] bg-[#FAF9F5] hover:border-[#D5D1C5] text-[#6B6860] hover:text-[#1F1E1D] cursor-pointer"
+                >
+                  <ExternalLink className="w-3 h-3" strokeWidth={1.5} />
+                </button>
+              </div>
+            </div>
+
+            {previewView === 'rendered' ? (
+              <iframe
+                key={htmlPreview.updatedAt}
+                title={htmlPreview.title}
+                srcDoc={htmlPreview.html}
+                sandbox="allow-scripts allow-forms allow-modals allow-popups"
+                className="flex-1 w-full border-0 bg-white"
+              />
+            ) : (
+              <pre className="flex-1 p-3 overflow-auto font-mono text-[11.5px] leading-[1.6] text-[#1F1E1D] bg-[#FAF9F5] m-0">
+                {htmlPreview.html}
+              </pre>
+            )}
+          </div>
+        )}
+
         {activeTab === 'diff' && (
           <div className="p-3 space-y-3">
             <div className="flex items-center justify-between text-[11.5px] text-[#6B6860]">
@@ -276,8 +367,26 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             </div>
             {selectedFile && (
               <div className="h-[46%] border-t border-[#E5E2D9] bg-[#FAF9F5] flex flex-col">
-                <div className="px-3 py-1.5 border-b border-[#E5E2D9] bg-[#F0EEE6]/70 font-mono text-[11px] text-[#6B6860] truncate">
-                  {selectedFile.path}
+                <div className="px-3 py-1.5 border-b border-[#E5E2D9] bg-[#F0EEE6]/70 flex items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] text-[#6B6860] truncate">
+                    {selectedFile.path}
+                  </span>
+                  {/\.(html?|htm)$/i.test(selectedFile.path) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenHtmlPreview(
+                          selectedFile.content,
+                          selectedFile.path.split('/').pop() || 'HTML 预览',
+                          selectedFile.path
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] bg-[#D97757] hover:bg-[#C66545] text-[11px] text-white shrink-0 cursor-pointer"
+                    >
+                      <Eye className="w-3 h-3" strokeWidth={1.5} />
+                      <span>预览</span>
+                    </button>
+                  )}
                 </div>
                 <pre className="flex-1 p-3 overflow-auto font-mono text-[11.5px] leading-[1.6] text-[#1F1E1D] m-0">
                   {selectedFile.content}

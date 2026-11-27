@@ -43,6 +43,8 @@ export const DEMO_STATE: WorkspaceState = {
   cwd: 'd:\\PiAgent\\pi-java',
   model: 'deepseek-v4.1-flash',
   provider: 'openai-compatible',
+  baseUrl: 'https://api.openai.com/v1',
+  hasApiKey: false,
   contextWindow: 128000,
   estimatedTokens: 14820,
   thinkingLevel: 'medium',

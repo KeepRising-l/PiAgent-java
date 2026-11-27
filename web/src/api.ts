@@ -119,11 +119,24 @@ export async function fetchModels(): Promise<{ current: string; provider: string
   return res.json();
 }
 
-export async function switchModelApi(model: string): Promise<{ model: string; provider: string; baseUrl: string }> {
+export async function switchModelApi(payload: {
+  model?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  tavilyApiKey?: string;
+  provider?: string;
+}): Promise<{
+  model: string;
+  provider: string;
+  baseUrl: string;
+  hasApiKey: boolean;
+  webSearchEnabled: boolean;
+  models: string[];
+}> {
   const res = await fetch('/api/model', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));

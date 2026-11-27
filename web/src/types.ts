@@ -128,6 +128,10 @@ export interface WorkspaceState {
   cwd: string;
   model: string;
   provider: string;
+  baseUrl?: string;
+  hasApiKey?: boolean;
+  webSearchEnabled?: boolean;
+  configFile?: string;
   contextWindow: number;
   estimatedTokens: number;
   thinkingLevel: string;

@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
-import { Check, ChevronDown, RefreshCw } from 'lucide-react';
+import { Check, ChevronDown, RefreshCw, SlidersHorizontal } from 'lucide-react';
 
 interface ModelSwitcherProps {
   currentModel: string;
   models: string[];
   onSelectModel: (modelId: string) => void;
   onRefreshModels: () => void;
+  onOpenSettings: () => void;
   align?: 'top' | 'bottom';
 }
 
@@ -14,6 +15,7 @@ export const ModelSwitcher: React.FC<ModelSwitcherProps> = ({
   models,
   onSelectModel,
   onRefreshModels,
+  onOpenSettings,
   align = 'top',
 }) => {
   const [open, setOpen] = useState(false);
@@ -110,6 +112,18 @@ export const ModelSwitcher: React.FC<ModelSwitcherProps> = ({
                 切换
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                onOpenSettings();
+              }}
+              className="w-full px-2 py-1.5 rounded-[6px] hover:bg-[#F0EEE6] flex items-center gap-1.5 text-[11.5px] text-[#6B6860] hover:text-[#1F1E1D] transition-colors cursor-pointer"
+            >
+              <SlidersHorizontal className="w-3 h-3" strokeWidth={1.5} />
+              <span>配置 API Key / Base URL…</span>
+            </button>
           </div>
         </>
       )}

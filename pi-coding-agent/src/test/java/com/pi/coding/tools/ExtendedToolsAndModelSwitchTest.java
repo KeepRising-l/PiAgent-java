@@ -6,6 +6,7 @@ import com.pi.ai.model.ContentBlock;
 import com.pi.ai.model.Model;
 import com.pi.ai.provider.FauxStreamFunction;
 import com.pi.ai.util.PiJson;
+import com.pi.coding.core.PiConfig;
 import com.pi.coding.modes.WebServer;
 import com.pi.coding.session.AgentSession;
 import com.pi.coding.session.SessionEntry;
@@ -193,6 +194,9 @@ class ExtendedToolsAndModelSwitchTest {
         assertTrue(sm.allEntries().stream().anyMatch(e -> e instanceof SessionEntry.ModelChangeEntry mc
                 && "workbuddy-ai/deepseek-v4.1-flash-sg".equals(mc.modelId())));
 
+        PiConfig cfgStore = new PiConfig(tempDir.resolve("config.json"));
+        session.setConfigStore(cfgStore);
+
         WebServer server = new WebServer(session, tempDir, null, null, null, 0);
         int port = server.start();
         HttpClient http = HttpClient.newHttpClient();
@@ -201,12 +205,35 @@ class ExtendedToolsAndModelSwitchTest {
             HttpResponse<String> switchResp = http.send(
                     HttpRequest.newBuilder(URI.create(base + "/api/model"))
                             .header("Content-Type", "application/json")
-                            .POST(HttpRequest.BodyPublishers.ofString("{\"model\":\"claude-sonnet-4-5\"}"))
+                            .POST(HttpRequest.BodyPublishers.ofString(
+                                    "{\"model\":\"claude-sonnet-4-5\",\"baseUrl\":\"http://127.0.0.1:3425/v1\",\"apiKey\":\"sk-test-secret\",\"tavilyApiKey\":\"tvly-test-key\"}"
+                            ))
                             .build(),
                     HttpResponse.BodyHandlers.ofString()
             );
             assertEquals(200, switchResp.statusCode());
             assertEquals("claude-sonnet-4-5", session.model().id());
+            assertEquals("http://127.0.0.1:3425/v1", session.model().baseUrl());
+            assertTrue(session.hasApiKey());
+            assertTrue(session.hasWebSearch());
+            assertFalse(switchResp.body().contains("sk-test-secret"), "Raw API key must never be echoed in response");
+            assertFalse(switchResp.body().contains("tvly-test-key"), "Raw Tavily key must never be echoed in response");
+
+            // Verify config was persisted to local PiConfig file
+            PiConfig.Data reloaded = cfgStore.load();
+            assertEquals("claude-sonnet-4-5", reloaded.model());
+            assertEquals("http://127.0.0.1:3425/v1", reloaded.baseUrl());
+            assertEquals("sk-test-secret", reloaded.apiKey());
+            assertEquals("tvly-test-key", reloaded.tavilyApiKey());
+
+            HttpResponse<String> stateResp = http.send(
+                    HttpRequest.newBuilder(URI.create(base + "/api/state")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, stateResp.statusCode());
+            assertTrue(stateResp.body().contains("\"hasApiKey\":true"));
+            assertTrue(stateResp.body().contains("\"webSearchEnabled\":true"));
+            assertFalse(stateResp.body().contains("sk-test-secret"));
 
             HttpResponse<String> listResp = http.send(
                     HttpRequest.newBuilder(URI.create(base + "/api/models")).GET().build(),

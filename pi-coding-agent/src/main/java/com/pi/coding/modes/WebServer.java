@@ -471,22 +471,33 @@ public final class WebServer {
         try {
             Map<String, Object> body = readJsonBody(ex);
             String modelId = body.get("model") instanceof String s ? s.trim() : "";
+            if (modelId.isEmpty()) {
+                modelId = session.model().id();
+            }
             String provider = body.get("provider") instanceof String s ? s : null;
             String baseUrl = body.get("baseUrl") instanceof String s ? s : null;
             String apiKey = body.get("apiKey") instanceof String s ? s : null;
-            var updated = session.switchModel(provider, modelId, baseUrl, apiKey);
-            broadcastEvent(Map.of(
-                    "type", "model_changed",
-                    "model", updated.id(),
-                    "provider", updated.provider(),
-                    "baseUrl", updated.baseUrl()
-            ));
-            sendJson(ex, 200, Map.of(
-                    "ok", true,
-                    "model", updated.id(),
-                    "provider", updated.provider(),
-                    "baseUrl", updated.baseUrl()
-            ));
+            String tavilyApiKey = body.get("tavilyApiKey") instanceof String s ? s : null;
+            var updated = session.updateConnectionSettings(provider, modelId, baseUrl, apiKey, tavilyApiKey);
+            List<String> availableModels = session.listAvailableModels();
+            Map<String, Object> ev = new LinkedHashMap<>();
+            ev.put("type", "model_changed");
+            ev.put("model", updated.id());
+            ev.put("provider", updated.provider());
+            ev.put("baseUrl", updated.baseUrl());
+            ev.put("hasApiKey", session.hasApiKey());
+            ev.put("webSearchEnabled", session.hasWebSearch());
+            broadcastEvent(ev);
+
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("ok", true);
+            resp.put("model", updated.id());
+            resp.put("provider", updated.provider());
+            resp.put("baseUrl", updated.baseUrl());
+            resp.put("hasApiKey", session.hasApiKey());
+            resp.put("webSearchEnabled", session.hasWebSearch());
+            resp.put("models", availableModels);
+            sendJson(ex, 200, resp);
         } catch (Exception e) {
             sendJson(ex, 400, Map.of("error", e.getMessage() == null ? "Invalid model" : e.getMessage()));
         }
@@ -635,8 +646,8 @@ public final class WebServer {
 
     private String runGitDiff() {
         try {
-            Process p = new ProcessBuilder("git", "-C", cwd.toString(), "diff", "--no-color")
-                    .redirectErrorStream(true)
+            Process p = new ProcessBuilder("git", "-C", cwd.toString(), "-c", "core.safecrlf=false", "diff", "--no-color")
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
                     .start();
             String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
             p.waitFor(3, TimeUnit.SECONDS);

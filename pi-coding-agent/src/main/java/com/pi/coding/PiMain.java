@@ -10,6 +10,7 @@ import com.pi.ai.provider.FauxStreamFunction;
 import com.pi.ai.provider.OpenAiCompletionsClient;
 import com.pi.ai.stream.StreamFunction;
 import com.pi.coding.core.Extension;
+import com.pi.coding.core.PiConfig;
 import com.pi.coding.core.SkillLoader;
 import com.pi.coding.memory.MarkdownMemoryStore;
 import com.pi.coding.memory.MemoryStore;
@@ -20,6 +21,7 @@ import com.pi.coding.modes.WebServer;
 import com.pi.coding.session.AgentSession;
 import com.pi.coding.session.RecoveryConfig;
 import com.pi.coding.session.SessionManager;
+import com.pi.coding.tools.WebSearchTool;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,14 +45,17 @@ public final class PiMain {
         Path cwd = Path.of("").toAbsolutePath().normalize();
         Path sessionFile = null;
         Path sessionDir = cwd.resolve(".pi").resolve("sessions");
+        PiConfig configStore = new PiConfig(PiConfig.defaultPath());
+        PiConfig.Data savedCfg = configStore.load();
+
         String sharedMemEnv = System.getenv("PI_MEMORY_DIR");
         Path sharedMemoryDir = (sharedMemEnv != null && !sharedMemEnv.isBlank())
                 ? Path.of(sharedMemEnv).toAbsolutePath().normalize()
                 : null;
-        String provider = envOr("PI_PROVIDER", "openai");
-        String modelId = envOr("PI_MODEL", "gpt-4o-mini");
-        String baseUrl = envOr("OPENAI_BASE_URL", "https://api.openai.com/v1");
-        String apiKey = envOr("OPENAI_API_KEY", "");
+        String provider = envOr("PI_PROVIDER", savedCfg.provider() != null ? savedCfg.provider() : "openai");
+        String modelId = envOr("PI_MODEL", savedCfg.model() != null ? savedCfg.model() : "gpt-4o-mini");
+        String baseUrl = envOr("OPENAI_BASE_URL", savedCfg.baseUrl() != null ? savedCfg.baseUrl() : "https://api.openai.com/v1");
+        String apiKey = envOr("OPENAI_API_KEY", savedCfg.apiKey() != null ? savedCfg.apiKey() : "");
         ThinkingLevel thinking = ThinkingLevel.OFF;
         int maxTokens = 0;
         int webPort = 3777;
@@ -106,6 +111,17 @@ public final class PiMain {
 
         List<SkillLoader.Skill> skills = SkillLoader.loadSkills(cwd.resolve(".pi").resolve("skills"));
         MemoryStore memoryStore = new MarkdownMemoryStore(cwd, sharedMemoryDir);
+        String effectiveAppendPrompt = appendSystemPrompt;
+        if ("web".equals(mode)) {
+            String webHint = "Web UI Preview Capability: You are running inside the pi-java Web UI workspace. "
+                    + "Whenever you create/update a .html/.htm file with write/edit OR include an ```html code block in your response, "
+                    + "the right-hand panel automatically renders it live in an embedded browser preview canvas. "
+                    + "When the user asks to generate or render an HTML page, visualization, or interactive widget, "
+                    + "directly generate a self-contained HTML file (or ```html block) instead of claiming you cannot render HTML.";
+            effectiveAppendPrompt = (effectiveAppendPrompt == null || effectiveAppendPrompt.isBlank())
+                    ? webHint
+                    : effectiveAppendPrompt + "\n\n" + webHint;
+        }
         AgentSession session = new AgentSession(
                 cwd,
                 model,
@@ -114,10 +130,16 @@ public final class PiMain {
                 sessionManager,
                 extensions,
                 skills,
-                appendSystemPrompt,
+                effectiveAppendPrompt,
                 recoveryConfig,
                 memoryStore
         );
+        session.setConfigStore(configStore);
+        if (!session.hasWebSearch() && savedCfg.tavilyApiKey() != null && !savedCfg.tavilyApiKey().isBlank()) {
+            session.setSearchConfig(new WebSearchTool.SearchConfig(
+                    WebSearchTool.Backend.TAVILY, savedCfg.tavilyApiKey(), "https://api.tavily.com/search"
+            ));
+        }
         if (thinking != ThinkingLevel.OFF) {
             session.setThinkingLevel(thinking);
         }
