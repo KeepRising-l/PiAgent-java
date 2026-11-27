@@ -1,0 +1,117 @@
+@import "tailwindcss";
+
+@theme {
+  --color-canvas: #FAF9F5;
+  --color-sidebar: #F0EEE6;
+  --color-surface: #F5F4EF;
+  --color-elevated: #FFFFFF;
+  --color-ink: #1F1E1D;
+  --color-ink-secondary: #6B6860;
+  --color-ink-muted: #969187;
+  --color-border: #E5E2D9;
+  --color-border-strong: #D5D1C5;
+  --color-accent: #D97757;
+  --color-accent-hover: #C66545;
+  --color-diff-add-bg: #E6F4EA;
+  --color-diff-add-ink: #1D5631;
+  --color-diff-del-bg: #FCE8E6;
+  --color-diff-del-ink: #8C2D25;
+
+  --font-serif: "Source Serif 4", Georgia, "Noto Serif SC", "Songti SC", serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", Consolas, "Courier New", monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: #FAF9F5;
+    color: #1F1E1D;
+    font-family: var(--font-sans);
+    overflow: hidden;
+  }
+
+  /* Quiet custom scrollbars */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #DDD9CE;
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #C7C2B5;
+  }
+}
+
+/* Editorial prose styling for AI responses */
+.editorial-prose {
+  font-family: var(--font-serif);
+  font-size: 15.5px;
+  line-height: 1.75;
+  color: #1F1E1D;
+  letter-spacing: -0.004em;
+}
+
+.editorial-prose p {
+  margin: 0.6em 0;
+}
+.editorial-prose p:first-child {
+  margin-top: 0;
+}
+.editorial-prose p:last-child {
+  margin-bottom: 0;
+}
+
+.editorial-prose h1,
+.editorial-prose h2,
+.editorial-prose h3 {
+  font-family: var(--font-serif);
+  font-weight: 600;
+  color: #1F1E1D;
+  margin-top: 1.15em;
+  margin-bottom: 0.4em;
+  line-height: 1.35;
+}
+.editorial-prose h1 { font-size: 1.3rem; }
+.editorial-prose h2 { font-size: 1.14rem; }
+.editorial-prose h3 { font-size: 1.02rem; }
+
+.editorial-prose ul,
+.editorial-prose ol {
+  margin: 0.55em 0;
+  padding-left: 1.35em;
+}
+.editorial-prose li {
+  margin: 0.25em 0;
+}
+.editorial-prose strong {
+  font-weight: 600;
+  color: #1F1E1D;
+}
+.editorial-prose code {
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  background-color: #F0EEE6;
+  border: 1px solid #E5E2D9;
+  border-radius: 4px;
+  padding: 0.1em 0.35em;
+  color: #1F1E1D;
+}
+
+@keyframes quiet-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.animate-quiet-pulse {
+  animation: quiet-pulse 1.5s ease-in-out infinite;
+}

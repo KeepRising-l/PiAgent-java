@@ -27,3 +27,9 @@ dependency-reduced-pom.xml
 .env.*
 .DS_Store
 Thumbs.db
+
+# Web UI build artifacts & deps
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+

@@ -9,19 +9,23 @@ import com.pi.ai.model.Usage;
 import com.pi.ai.provider.FauxStreamFunction;
 import com.pi.ai.provider.OpenAiCompletionsClient;
 import com.pi.ai.stream.StreamFunction;
+import com.pi.coding.core.Extension;
 import com.pi.coding.core.SkillLoader;
 import com.pi.coding.memory.MarkdownMemoryStore;
 import com.pi.coding.memory.MemoryStore;
 import com.pi.coding.modes.InteractiveCliMode;
 import com.pi.coding.modes.PrintMode;
 import com.pi.coding.modes.RpcServer;
+import com.pi.coding.modes.WebServer;
 import com.pi.coding.session.AgentSession;
 import com.pi.coding.session.RecoveryConfig;
 import com.pi.coding.session.SessionManager;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 
 /**
  * CLI entry point for pi-java supporting interactive CLI, -p/--print, --mode json, and --mode rpc.
@@ -49,6 +53,8 @@ public final class PiMain {
         String apiKey = envOr("OPENAI_API_KEY", "");
         ThinkingLevel thinking = ThinkingLevel.OFF;
         int maxTokens = 0;
+        int webPort = 3777;
+        Path webDistDir = null;
         RecoveryConfig recoveryConfig = RecoveryConfig.defaults();
         String appendSystemPrompt = null;
         List<String> positional = new ArrayList<>();
@@ -62,6 +68,8 @@ public final class PiMain {
                 }
                 case "-p", "--print" -> printFlag = true;
                 case "--mode" -> mode = nextArg(args, ++i, "--mode");
+                case "--port" -> webPort = Integer.parseInt(nextArg(args, ++i, "--port"));
+                case "--web-dir" -> webDistDir = Path.of(nextArg(args, ++i, "--web-dir")).toAbsolutePath().normalize();
                 case "--cwd" -> cwd = Path.of(nextArg(args, ++i, "--cwd")).toAbsolutePath().normalize();
                 case "--session" -> sessionFile = Path.of(nextArg(args, ++i, "--session"));
                 case "--session-dir" -> sessionDir = Path.of(nextArg(args, ++i, "--session-dir"));
@@ -93,6 +101,9 @@ public final class PiMain {
         Model model = Model.openAiCompatible(modelId, provider, baseUrl, maxTokens);
         StreamFunction streamFn = useFaux ? createDemoFauxStream() : new OpenAiCompletionsClient();
 
+        WebServer.ApprovalGate approvalGate = "web".equals(mode) ? new WebServer.ApprovalGate() : null;
+        List<Extension> extensions = approvalGate == null ? List.of() : List.of(approvalGate);
+
         List<SkillLoader.Skill> skills = SkillLoader.loadSkills(cwd.resolve(".pi").resolve("skills"));
         MemoryStore memoryStore = new MarkdownMemoryStore(cwd, sharedMemoryDir);
         AgentSession session = new AgentSession(
@@ -101,7 +112,7 @@ public final class PiMain {
                 streamFn,
                 apiKey,
                 sessionManager,
-                List.of(),
+                extensions,
                 skills,
                 appendSystemPrompt,
                 recoveryConfig,
@@ -112,7 +123,21 @@ public final class PiMain {
         }
 
         String prompt = String.join(" ", positional).trim();
-        if ("rpc".equals(mode)) {
+        if ("web".equals(mode)) {
+            webDistDir = resolveWebDistDir(webDistDir);
+            WebServer webServer = new WebServer(session, cwd, noSession ? null : sessionDir, webDistDir, approvalGate, webPort);
+            int boundPort = webServer.start();
+            System.out.println("pi-java Web UI server listening at http://127.0.0.1:" + boundPort);
+            if (webDistDir != null) {
+                System.out.println("Serving Web UI static assets from: " + webDistDir);
+            }
+            CountDownLatch keepAlive = new CountDownLatch(1);
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                webServer.stop();
+                keepAlive.countDown();
+            }));
+            keepAlive.await();
+        } else if ("rpc".equals(mode)) {
             new RpcServer(session, cwd, noSession ? null : sessionDir, System.in, System.out).run();
         } else if ("json".equals(mode)) {
             if (prompt.isEmpty()) {
@@ -147,6 +172,30 @@ public final class PiMain {
         return args[index];
     }
 
+    private static Path resolveWebDistDir(Path explicit) {
+        if (explicit != null) {
+            return explicit;
+        }
+        Path cwdCandidate = Path.of("web", "dist").toAbsolutePath().normalize();
+        if (Files.isDirectory(cwdCandidate)) {
+            return cwdCandidate;
+        }
+        try {
+            Path codeLoc = Path.of(PiMain.class.getProtectionDomain().getCodeSource().getLocation().toURI())
+                    .toAbsolutePath().normalize();
+            Path dir = Files.isRegularFile(codeLoc) ? codeLoc.getParent() : codeLoc;
+            for (int i = 0; i < 4 && dir != null; i++) {
+                Path candidate = dir.resolve("web").resolve("dist").normalize();
+                if (Files.isDirectory(candidate)) {
+                    return candidate;
+                }
+                dir = dir.getParent();
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
     private static String envOr(String name, String fallback) {
         String v = System.getenv(name);
         return (v == null || v.isBlank()) ? fallback : v;
@@ -158,7 +207,9 @@ public final class PiMain {
 
                 Options:
                   -p, --print                Run single prompt and print response
-                  --mode <text|json|rpc>     Execution mode (default: text)
+                  --mode <text|json|rpc|web> Execution mode (default: text)
+                  --port <n>                 Port for --mode web (default: 3777)
+                  --web-dir <dir>            Static web/dist directory for --mode web
                   --cwd <dir>                Working directory
                   --session <file>           Open/resume specific JSONL session file
                   --session-dir <dir>        Directory for new session JSONL files

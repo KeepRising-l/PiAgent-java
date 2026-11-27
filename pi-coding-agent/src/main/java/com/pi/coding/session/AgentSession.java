@@ -352,6 +352,22 @@ public final class AgentSession {
         agent.setSystemPrompt(systemPrompt);
     }
 
+    public synchronized void switchSession(SessionManager targetManager) {
+        agent.reset();
+        this.sessionManager = targetManager;
+        String systemPrompt = SystemPromptBuilder.build(cwd, agent.tools(), skills, customAppendPrompt, memoryStore);
+        agent.setSystemPrompt(systemPrompt);
+        restoreFromSessionManager();
+    }
+
+    public Model model() {
+        return agent.model();
+    }
+
+    public long estimatedTokens() {
+        return Compaction.estimateAgentMessageTokens(agent.messages());
+    }
+
     public void setModel(Model model) {
         agent.setModel(model);
         sessionManager.appendModelChange(model.provider(), model.id());
@@ -370,6 +386,8 @@ public final class AgentSession {
         state.put("cwd", cwd.toString());
         state.put("model", agent.model().id());
         state.put("provider", agent.model().provider());
+        state.put("contextWindow", agent.model().contextWindow());
+        state.put("estimatedTokens", estimatedTokens());
         state.put("thinkingLevel", agent.thinkingLevel().wireValue());
         state.put("isStreaming", agent.isStreaming());
         state.put("messageCount", agent.messages().size());
