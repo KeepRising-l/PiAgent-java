@@ -33,6 +33,18 @@ public final class PrintMode {
                     printedHeading[0] = false;
                 }
                 System.err.println("[tool] " + ts.toolName() + " " + ts.args());
+            } else if (event instanceof AgentSessionEvent.AutoRetryStart retry) {
+                System.err.println("\n[retry " + retry.attempt() + "/" + retry.maxAttempts() + "] "
+                        + retry.errorMessage() + " (waiting " + retry.delayMs() + "ms)");
+            } else if (event instanceof AgentSessionEvent.CompactionStart cs) {
+                System.err.println("\n[compaction:" + cs.reason() + "] Compacting older conversation...");
+            } else if (event instanceof AgentSessionEvent.CompactionEnd ce) {
+                System.err.println("[compaction:" + ce.reason() + "] "
+                        + (ce.compacted()
+                        ? "Done (tokensBefore=" + ce.tokensBefore() + (ce.willRetry() ? ", retrying..." : "") + ")"
+                        : "Skipped"));
+            } else if (event instanceof AgentSessionEvent.LoopGuardTriggered lg) {
+                System.err.println("\n[loop-guard:" + lg.guardType() + "] " + lg.reason());
             } else if (event instanceof AgentSessionEvent.MessageEnd me) {
                 if (me.message() instanceof Map<?, ?> m && "assistant".equals(m.get("role"))) {
                     Object stopReason = m.get("stopReason");

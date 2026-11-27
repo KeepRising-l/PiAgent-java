@@ -16,6 +16,7 @@ import com.pi.ai.stream.StreamOptions;
 import com.pi.ai.util.PiJson;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URI;
@@ -28,8 +29,12 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /**
  * OpenAI Chat Completions streaming provider implementing Pi's StreamFunction contract.
@@ -45,13 +50,29 @@ public final class OpenAiCompletionsClient implements StreamFunction {
     });
 
     private final HttpClient httpClient;
+    private final RetryPolicy retryPolicy;
+    private volatile Consumer<RetryPolicy.RetryEvent> retryListener;
 
     public OpenAiCompletionsClient() {
-        this(HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build());
+        this(HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build(), RetryPolicy.defaultPolicy());
     }
 
     public OpenAiCompletionsClient(HttpClient httpClient) {
+        this(httpClient, RetryPolicy.defaultPolicy());
+    }
+
+    public OpenAiCompletionsClient(HttpClient httpClient, RetryPolicy retryPolicy) {
         this.httpClient = httpClient;
+        this.retryPolicy = retryPolicy == null ? RetryPolicy.defaultPolicy() : retryPolicy;
+    }
+
+    public RetryPolicy retryPolicy() {
+        return retryPolicy;
+    }
+
+    public OpenAiCompletionsClient onRetry(Consumer<RetryPolicy.RetryEvent> listener) {
+        this.retryListener = listener;
+        return this;
     }
 
     @Override
@@ -76,6 +97,7 @@ public final class OpenAiCompletionsClient implements StreamFunction {
             return;
         }
 
+        HttpRequest request;
         try {
             Map<String, Object> body = buildRequestBody(model, context, options);
             String endpoint = resolveEndpoint(model.baseUrl());
@@ -89,35 +111,114 @@ public final class OpenAiCompletionsClient implements StreamFunction {
             if (apiKey != null && !apiKey.isBlank()) {
                 reqBuilder.header("Authorization", "Bearer " + apiKey);
             }
+            request = reqBuilder.build();
+        } catch (Exception e) {
+            emitTerminalError(stream, model, StopReason.ERROR, e.getMessage(), startedAt);
+            return;
+        }
 
-            HttpResponse<InputStream> response = httpClient.send(
-                    reqBuilder.build(),
-                    HttpResponse.BodyHandlers.ofInputStream()
-            );
+        for (int attempt = 0; ; attempt++) {
+            if (signal != null && signal.isCancelled()) {
+                emitTerminalError(stream, model, StopReason.ABORTED, "Request aborted", startedAt);
+                return;
+            }
 
-            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            HttpResponse<InputStream> response;
+            try {
+                response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                StopReason reason = (signal != null && signal.isCancelled()) ? StopReason.ABORTED : StopReason.ERROR;
+                String msg = reason == StopReason.ABORTED ? "Request aborted" : "Request interrupted";
+                emitTerminalError(stream, model, reason, msg, startedAt);
+                return;
+            } catch (Exception e) {
+                if (signal != null && signal.isCancelled()) {
+                    emitTerminalError(stream, model, StopReason.ABORTED, "Request aborted", startedAt);
+                    return;
+                }
+                String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                if (e instanceof IOException && attempt < retryPolicy.maxRetries()) {
+                    int nextAttempt = attempt + 1;
+                    long delayMs = retryPolicy.computeDelayMs(nextAttempt, null, ThreadLocalRandom.current().nextDouble());
+                    notifyRetry(new RetryPolicy.RetryEvent(nextAttempt, retryPolicy.maxRetries(), delayMs, 0, msg));
+                    if (!sleepCancellable(delayMs, signal)) {
+                        emitTerminalError(stream, model, StopReason.ABORTED, "Request aborted", startedAt);
+                        return;
+                    }
+                    continue;
+                }
+                emitTerminalError(stream, model, StopReason.ERROR, msg, startedAt);
+                return;
+            }
+
+            int status = response.statusCode();
+            if (status < 200 || status >= 300) {
                 String errorBody;
                 try (InputStream errStream = response.body()) {
                     errorBody = new String(errStream.readAllBytes(), StandardCharsets.UTF_8);
+                } catch (Exception e) {
+                    errorBody = e.getMessage() != null ? e.getMessage() : "";
                 }
-                emitTerminalError(
-                        stream,
-                        model,
-                        StopReason.ERROR,
-                        "HTTP " + response.statusCode() + ": " + truncate(errorBody, 400),
-                        startedAt
-                );
+                String errText = "HTTP " + status + ": " + truncate(errorBody, 400);
+                if (RetryPolicy.isRetryableStatus(status)
+                        && attempt < retryPolicy.maxRetries()
+                        && (signal == null || !signal.isCancelled())) {
+                    String retryAfter = response.headers().firstValue("Retry-After").orElse(null);
+                    int nextAttempt = attempt + 1;
+                    long delayMs = retryPolicy.computeDelayMs(nextAttempt, retryAfter, ThreadLocalRandom.current().nextDouble());
+                    notifyRetry(new RetryPolicy.RetryEvent(nextAttempt, retryPolicy.maxRetries(), delayMs, status, errText));
+                    if (!sleepCancellable(delayMs, signal)) {
+                        emitTerminalError(stream, model, StopReason.ABORTED, "Request aborted", startedAt);
+                        return;
+                    }
+                    continue;
+                }
+                emitTerminalError(stream, model, StopReason.ERROR, errText, startedAt);
                 return;
             }
 
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
                 consumeSseStream(reader.lines()::iterator, model, signal, stream, startedAt);
+            } catch (Exception e) {
+                StopReason reason = (signal != null && signal.isCancelled()) ? StopReason.ABORTED : StopReason.ERROR;
+                String msg = reason == StopReason.ABORTED ? "Request aborted" : e.getMessage();
+                emitTerminalError(stream, model, reason, msg, startedAt);
             }
-        } catch (Exception e) {
-            StopReason reason = (signal != null && signal.isCancelled()) ? StopReason.ABORTED : StopReason.ERROR;
-            String msg = reason == StopReason.ABORTED ? "Request aborted" : e.getMessage();
-            emitTerminalError(stream, model, reason, msg, startedAt);
+            return;
+        }
+    }
+
+    private void notifyRetry(RetryPolicy.RetryEvent event) {
+        Consumer<RetryPolicy.RetryEvent> listener = this.retryListener;
+        if (listener != null) {
+            try {
+                listener.accept(event);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    static boolean sleepCancellable(long delayMs, CancellationToken signal) {
+        if (signal != null && signal.isCancelled()) {
+            return false;
+        }
+        if (delayMs <= 0L) {
+            return true;
+        }
+        CountDownLatch latch = new CountDownLatch(1);
+        Runnable unreg = signal != null ? signal.onCancel(latch::countDown) : null;
+        try {
+            latch.await(delayMs, TimeUnit.MILLISECONDS);
+            return signal == null || !signal.isCancelled();
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return false;
+        } finally {
+            if (unreg != null) {
+                unreg.run();
+            }
         }
     }
 

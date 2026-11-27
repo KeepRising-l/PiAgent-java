@@ -2,18 +2,22 @@ package com.pi.coding.session;
 
 import com.pi.agent.Agent;
 import com.pi.agent.loop.AgentHooks;
+import com.pi.agent.model.AgentContext;
 import com.pi.agent.model.AgentEvent;
 import com.pi.agent.model.AgentMessage;
 import com.pi.agent.model.AgentTool;
 import com.pi.agent.model.AgentToolResult;
+import com.pi.ai.model.Message;
+import com.pi.ai.model.Model;
+import com.pi.ai.model.StopReason;
+import com.pi.ai.model.ThinkingLevel;
+import com.pi.ai.provider.OpenAiCompletionsClient;
+import com.pi.ai.stream.StreamFunction;
+import com.pi.ai.util.ContextOverflow;
 import com.pi.coding.core.Extension;
 import com.pi.coding.core.SkillLoader;
 import com.pi.coding.core.SystemPromptBuilder;
 import com.pi.coding.tools.CodingTools;
-import com.pi.ai.model.Message;
-import com.pi.ai.model.Model;
-import com.pi.ai.model.ThinkingLevel;
-import com.pi.ai.stream.StreamFunction;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -25,7 +29,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
 /**
- * Central orchestrator wiring Agent + SessionManager + CodingTools + Extensions + Compaction.
+ * Central orchestrator wiring Agent + SessionManager + CodingTools + Extensions + Compaction + Auto-Recovery.
  * All upper modes (Interactive CLI, Print/JSON, RPC) are thin adapters over AgentSession.
  */
 public final class AgentSession {
@@ -38,6 +42,9 @@ public final class AgentSession {
     private final List<SkillLoader.Skill> skills;
     private final String customAppendPrompt;
     private volatile String apiKey;
+    private volatile RecoveryConfig recoveryConfig;
+    private volatile boolean overflowRecoveryAttempted = false;
+    private final LoopGuard loopGuard = new LoopGuard();
 
     private final List<Consumer<AgentSessionEvent>> listeners = new CopyOnWriteArrayList<>();
 
@@ -51,6 +58,20 @@ public final class AgentSession {
             List<SkillLoader.Skill> skills,
             String customAppendPrompt
     ) {
+        this(cwd, model, streamFn, apiKey, sessionManager, extensions, skills, customAppendPrompt, RecoveryConfig.defaults());
+    }
+
+    public AgentSession(
+            Path cwd,
+            Model model,
+            StreamFunction streamFn,
+            String apiKey,
+            SessionManager sessionManager,
+            List<Extension> extensions,
+            List<SkillLoader.Skill> skills,
+            String customAppendPrompt,
+            RecoveryConfig recoveryConfig
+    ) {
         this.cwd = cwd.toAbsolutePath().normalize();
         this.streamFn = streamFn;
         this.apiKey = apiKey;
@@ -58,6 +79,13 @@ public final class AgentSession {
         this.extensions = extensions == null ? List.of() : List.copyOf(extensions);
         this.skills = skills == null ? List.of() : List.copyOf(skills);
         this.customAppendPrompt = customAppendPrompt;
+        this.recoveryConfig = recoveryConfig == null ? RecoveryConfig.defaults() : recoveryConfig;
+
+        if (this.streamFn instanceof OpenAiCompletionsClient client) {
+            client.onRetry(ev -> emit(new AgentSessionEvent.AutoRetryStart(
+                    ev.attempt(), ev.maxAttempts(), ev.delayMs(), ev.statusCode(), ev.errorMessage()
+            )));
+        }
 
         this.agent = new Agent(model, streamFn);
         this.agent.setApiKeyResolver(provider -> this.apiKey);
@@ -80,16 +108,42 @@ public final class AgentSession {
         String systemPrompt = SystemPromptBuilder.build(this.cwd, allTools, this.skills, extPrompt.toString());
         this.agent.setSystemPrompt(systemPrompt);
 
-        wireExtensionHooks();
+        wireSessionHooks();
         restoreFromSessionManager();
         this.agent.subscribe(this::onAgentEvent);
     }
 
-    private void wireExtensionHooks() {
-        if (extensions.isEmpty()) {
-            return;
-        }
+    public RecoveryConfig recoveryConfig() {
+        return recoveryConfig;
+    }
+
+    public void setRecoveryConfig(RecoveryConfig recoveryConfig) {
+        this.recoveryConfig = recoveryConfig == null ? RecoveryConfig.defaults() : recoveryConfig;
+    }
+
+    private void wireSessionHooks() {
+        agent.setPrepareNextTurn(lastTurn -> {
+            long reportedInput = (lastTurn != null && lastTurn.message() != null && lastTurn.message().usage() != null)
+                    ? lastTurn.message().usage().input()
+                    : 0L;
+            if (maybeCompactForThreshold(reportedInput)) {
+                return new AgentHooks.LoopTurnUpdate(
+                        new AgentContext(agent.messages(), lastTurn.context().tools()),
+                        null,
+                        null,
+                        null
+                );
+            }
+            return null;
+        });
+
         agent.setBeforeToolCall(ctx -> {
+            AgentHooks.BeforeToolCallResult guardResult = loopGuard.checkToolCall(
+                    ctx.toolCall().name(), ctx.args(), this.recoveryConfig, this::emit
+            );
+            if (guardResult != null && guardResult.block()) {
+                return guardResult;
+            }
             for (Extension ext : extensions) {
                 AgentHooks.BeforeToolCallResult res = ext.onBeforeToolCall(ctx);
                 if (res != null && res.block()) {
@@ -98,19 +152,24 @@ public final class AgentSession {
             }
             return AgentHooks.BeforeToolCallResult.allow();
         });
-        agent.setAfterToolCall(ctx -> {
-            AgentToolResult current = ctx.result();
-            for (Extension ext : extensions) {
-                AgentHooks.AfterToolCallContext nextCtx = new AgentHooks.AfterToolCallContext(
-                        ctx.assistantMessage(), ctx.toolCall(), ctx.args(), current, ctx.context()
-                );
-                AgentToolResult updated = ext.onAfterToolCall(nextCtx);
-                if (updated != null) {
-                    current = updated;
+
+        agent.setFinishTurn(ctx -> loopGuard.checkFinishTurn(ctx, this.recoveryConfig, this::emit));
+
+        if (!extensions.isEmpty()) {
+            agent.setAfterToolCall(ctx -> {
+                AgentToolResult current = ctx.result();
+                for (Extension ext : extensions) {
+                    AgentHooks.AfterToolCallContext nextCtx = new AgentHooks.AfterToolCallContext(
+                            ctx.assistantMessage(), ctx.toolCall(), ctx.args(), current, ctx.context()
+                    );
+                    AgentToolResult updated = ext.onAfterToolCall(nextCtx);
+                    if (updated != null) {
+                        current = updated;
+                    }
                 }
-            }
-            return current;
-        });
+                return current;
+            });
+        }
     }
 
     private void restoreFromSessionManager() {
@@ -138,7 +197,80 @@ public final class AgentSession {
     }
 
     public CompletableFuture<List<AgentMessage>> prompt(String text) {
-        return agent.prompt(text).whenComplete((msgs, err) -> emit(new AgentSessionEvent.AgentSettled()));
+        overflowRecoveryAttempted = false;
+        loopGuard.reset();
+        maybeCompactForThreshold(0L);
+        return agent.prompt(text)
+                .thenCompose(this::maybeRecoverFromOverflow)
+                .whenComplete((msgs, err) -> emit(new AgentSessionEvent.AgentSettled()));
+    }
+
+    private CompletableFuture<List<AgentMessage>> maybeRecoverFromOverflow(List<AgentMessage> initialMsgs) {
+        RecoveryConfig cfg = this.recoveryConfig;
+        if (!cfg.autoCompactionEnabled() || overflowRecoveryAttempted) {
+            return CompletableFuture.completedFuture(initialMsgs);
+        }
+        Message.AssistantMessage lastAssistant = findLastAssistant(initialMsgs);
+        if (lastAssistant == null || !ContextOverflow.isOverflow(lastAssistant, agent.model().contextWindow())) {
+            return CompletableFuture.completedFuture(initialMsgs);
+        }
+        overflowRecoveryAttempted = true;
+        String failedEntryId = rollbackTrailingAssistantError();
+        Compaction.CompactionResult res = compactInternal(cfg.keepRecentMessages(), "overflow", true);
+        if (!res.compacted()) {
+            if (failedEntryId != null) {
+                sessionManager.branch(failedEntryId);
+                restoreFromSessionManager();
+            }
+            return CompletableFuture.completedFuture(initialMsgs);
+        }
+        return agent.continueRun().thenApply(retryMsgs -> {
+            List<AgentMessage> combined = new ArrayList<>(initialMsgs);
+            combined.addAll(retryMsgs);
+            return List.copyOf(combined);
+        });
+    }
+
+    private synchronized String rollbackTrailingAssistantError() {
+        String leaf = sessionManager.leafId();
+        SessionEntry entry = sessionManager.getEntry(leaf);
+        if (entry instanceof SessionEntry.MessageEntry me
+                && me.message() instanceof Message.AssistantMessage am
+                && am.stopReason() == StopReason.ERROR) {
+            sessionManager.branch(me.parentId());
+            return leaf;
+        }
+        return null;
+    }
+
+    private synchronized boolean maybeCompactForThreshold(long reportedInputTokens) {
+        RecoveryConfig cfg = this.recoveryConfig;
+        int window = agent.model().contextWindow();
+        if (!cfg.autoCompactionEnabled() || window <= 0) {
+            return false;
+        }
+        long currentTokens = reportedInputTokens > 0L
+                ? reportedInputTokens
+                : Compaction.estimateAgentMessageTokens(agent.messages());
+        long threshold = Math.round(window * cfg.compactionThresholdRatio());
+        if (currentTokens < threshold) {
+            return false;
+        }
+        Compaction.CompactionResult res = compactInternal(cfg.keepRecentMessages(), "threshold", false);
+        return res.compacted();
+    }
+
+    private static Message.AssistantMessage findLastAssistant(List<AgentMessage> messages) {
+        if (messages == null) {
+            return null;
+        }
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            if (messages.get(i) instanceof AgentMessage.LlmMessage llm
+                    && llm.message() instanceof Message.AssistantMessage am) {
+                return am;
+            }
+        }
+        return null;
     }
 
     public void steer(String text) {
@@ -158,14 +290,25 @@ public final class AgentSession {
     }
 
     public synchronized Compaction.CompactionResult compact(int keepRecentMessages) {
-        emit(new AgentSessionEvent.CompactionStart());
+        return compactInternal(keepRecentMessages, "manual", false);
+    }
+
+    private synchronized Compaction.CompactionResult compactInternal(
+            int keepRecentMessages,
+            String reason,
+            boolean willRetryIfCompacted
+    ) {
+        emit(new AgentSessionEvent.CompactionStart(reason));
         Compaction.CompactionResult result = Compaction.compact(
                 sessionManager, agent.model(), streamFn, apiKey, keepRecentMessages
         );
         if (result.compacted()) {
             restoreFromSessionManager();
         }
-        emit(new AgentSessionEvent.CompactionEnd(result.compacted(), result.tokensBefore(), result.summary()));
+        boolean willRetry = willRetryIfCompacted && result.compacted();
+        emit(new AgentSessionEvent.CompactionEnd(
+                reason, result.compacted(), result.tokensBefore(), result.summary(), willRetry
+        ));
         return result;
     }
 

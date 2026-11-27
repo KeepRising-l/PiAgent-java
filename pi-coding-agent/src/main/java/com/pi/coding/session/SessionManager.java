@@ -104,6 +104,15 @@ public final class SessionManager {
         return List.copyOf(entries);
     }
 
+    public synchronized SessionEntry getEntry(String entryId) {
+        return entryId == null ? null : byId.get(entryId);
+    }
+
+    public synchronized String parentIdOf(String entryId) {
+        SessionEntry entry = entryId == null ? null : byId.get(entryId);
+        return entry == null ? null : parentIdOf(entry);
+    }
+
     public synchronized String appendMessage(Message message) {
         String id = newEntryId();
         SessionEntry.MessageEntry entry = new SessionEntry.MessageEntry(

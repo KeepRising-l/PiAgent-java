@@ -14,6 +14,7 @@ import com.pi.coding.modes.InteractiveCliMode;
 import com.pi.coding.modes.PrintMode;
 import com.pi.coding.modes.RpcServer;
 import com.pi.coding.session.AgentSession;
+import com.pi.coding.session.RecoveryConfig;
 import com.pi.coding.session.SessionManager;
 
 import java.nio.file.Path;
@@ -42,6 +43,7 @@ public final class PiMain {
         String apiKey = envOr("OPENAI_API_KEY", "");
         ThinkingLevel thinking = ThinkingLevel.OFF;
         int maxTokens = 0;
+        RecoveryConfig recoveryConfig = RecoveryConfig.defaults();
         String appendSystemPrompt = null;
         List<String> positional = new ArrayList<>();
 
@@ -64,6 +66,8 @@ public final class PiMain {
                 case "--api-key" -> apiKey = nextArg(args, ++i, "--api-key");
                 case "--thinking" -> thinking = ThinkingLevel.valueOf(nextArg(args, ++i, "--thinking").toUpperCase());
                 case "--max-tokens" -> maxTokens = Integer.parseInt(nextArg(args, ++i, "--max-tokens"));
+                case "--max-turns" -> recoveryConfig = recoveryConfig.withMaxTurns(Integer.parseInt(nextArg(args, ++i, "--max-turns")));
+                case "--no-auto-compact" -> recoveryConfig = recoveryConfig.withAutoCompactionEnabled(false);
                 case "--append-system-prompt" -> appendSystemPrompt = nextArg(args, ++i, "--append-system-prompt");
                 case "--faux" -> useFaux = true;
                 default -> positional.add(arg);
@@ -91,7 +95,8 @@ public final class PiMain {
                 sessionManager,
                 List.of(),
                 skills,
-                appendSystemPrompt
+                appendSystemPrompt,
+                recoveryConfig
         );
         if (thinking != ThinkingLevel.OFF) {
             session.setThinkingLevel(thinking);
@@ -154,6 +159,9 @@ public final class PiMain {
                   --base-url <url>           OpenAI-compatible base URL (env: OPENAI_BASE_URL)
                   --api-key <key>            API key (env: OPENAI_API_KEY)
                   --thinking <level>         off|minimal|low|medium|high
+                  --max-tokens <n>           Override max_tokens per completion
+                  --max-turns <n>            Max loop turns per prompt (default: 25, 0 = unlimited)
+                  --no-auto-compact          Disable automatic threshold/overflow compaction
                   --faux                     Use deterministic offline faux model
                   -h, --help                 Show this help""");
     }

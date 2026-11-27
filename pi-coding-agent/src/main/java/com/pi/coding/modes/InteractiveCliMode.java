@@ -137,6 +137,30 @@ public final class InteractiveCliMode {
             } else if (event instanceof AgentSessionEvent.ToolExecutionEnd te) {
                 out.println("[tool:end] " + te.toolName()
                         + " (" + te.durationMs() + "ms" + (te.isError() ? ", ERROR" : "") + ")");
+            } else if (event instanceof AgentSessionEvent.AutoRetryStart retry) {
+                if (inLine[0]) {
+                    out.println();
+                    inLine[0] = false;
+                }
+                out.println("[retry " + retry.attempt() + "/" + retry.maxAttempts() + "] "
+                        + retry.errorMessage() + " (waiting " + retry.delayMs() + "ms)");
+            } else if (event instanceof AgentSessionEvent.CompactionStart cs) {
+                if (inLine[0]) {
+                    out.println();
+                    inLine[0] = false;
+                }
+                out.println("[compaction:" + cs.reason() + "] Compacting older conversation...");
+            } else if (event instanceof AgentSessionEvent.CompactionEnd ce) {
+                out.println("[compaction:" + ce.reason() + "] "
+                        + (ce.compacted()
+                        ? "Done (tokensBefore=" + ce.tokensBefore() + (ce.willRetry() ? ", retrying..." : "") + ")"
+                        : "Skipped"));
+            } else if (event instanceof AgentSessionEvent.LoopGuardTriggered lg) {
+                if (inLine[0]) {
+                    out.println();
+                    inLine[0] = false;
+                }
+                out.println("[loop-guard:" + lg.guardType() + "] " + lg.reason());
             } else if (event instanceof AgentSessionEvent.MessageEnd me) {
                 if (inLine[0]) {
                     out.println();

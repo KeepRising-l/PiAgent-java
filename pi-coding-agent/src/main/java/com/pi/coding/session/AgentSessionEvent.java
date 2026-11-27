@@ -27,7 +27,9 @@ public sealed interface AgentSessionEvent permits
         AgentSessionEvent.ToolExecutionEnd,
         AgentSessionEvent.AgentSettled,
         AgentSessionEvent.CompactionStart,
-        AgentSessionEvent.CompactionEnd {
+        AgentSessionEvent.CompactionEnd,
+        AgentSessionEvent.AutoRetryStart,
+        AgentSessionEvent.LoopGuardTriggered {
 
     String type();
 
@@ -202,7 +204,11 @@ public sealed interface AgentSessionEvent permits
         }
     }
 
-    record CompactionStart() implements AgentSessionEvent {
+    record CompactionStart(String reason) implements AgentSessionEvent {
+        public CompactionStart() {
+            this("manual");
+        }
+
         @Override
         public String type() {
             return "compaction_start";
@@ -210,11 +216,19 @@ public sealed interface AgentSessionEvent permits
 
         @Override
         public Map<String, Object> toWireMap() {
-            return Map.of("type", type());
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("type", type());
+            m.put("reason", reason == null ? "manual" : reason);
+            return m;
         }
     }
 
-    record CompactionEnd(boolean compacted, long tokensBefore, String summary) implements AgentSessionEvent {
+    record CompactionEnd(String reason, boolean compacted, long tokensBefore, String summary, boolean willRetry)
+            implements AgentSessionEvent {
+        public CompactionEnd(boolean compacted, long tokensBefore, String summary) {
+            this("manual", compacted, tokensBefore, summary, false);
+        }
+
         @Override
         public String type() {
             return "compaction_end";
@@ -224,11 +238,53 @@ public sealed interface AgentSessionEvent permits
         public Map<String, Object> toWireMap() {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("type", type());
+            m.put("reason", reason == null ? "manual" : reason);
             m.put("compacted", compacted);
             m.put("tokensBefore", tokensBefore);
+            m.put("willRetry", willRetry);
             if (summary != null) {
                 m.put("summary", summary);
             }
+            return m;
+        }
+    }
+
+    record AutoRetryStart(int attempt, int maxAttempts, long delayMs, int statusCode, String errorMessage)
+            implements AgentSessionEvent {
+        @Override
+        public String type() {
+            return "auto_retry_start";
+        }
+
+        @Override
+        public Map<String, Object> toWireMap() {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("type", type());
+            m.put("attempt", attempt);
+            m.put("maxAttempts", maxAttempts);
+            m.put("delayMs", delayMs);
+            m.put("statusCode", statusCode);
+            if (errorMessage != null) {
+                m.put("errorMessage", errorMessage);
+            }
+            return m;
+        }
+    }
+
+    record LoopGuardTriggered(String guardType, String reason, boolean terminated)
+            implements AgentSessionEvent {
+        @Override
+        public String type() {
+            return "loop_guard_triggered";
+        }
+
+        @Override
+        public Map<String, Object> toWireMap() {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("type", type());
+            m.put("guardType", guardType);
+            m.put("reason", reason);
+            m.put("terminated", terminated);
             return m;
         }
     }
