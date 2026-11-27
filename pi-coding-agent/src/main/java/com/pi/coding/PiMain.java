@@ -10,6 +10,8 @@ import com.pi.ai.provider.FauxStreamFunction;
 import com.pi.ai.provider.OpenAiCompletionsClient;
 import com.pi.ai.stream.StreamFunction;
 import com.pi.coding.core.SkillLoader;
+import com.pi.coding.memory.MarkdownMemoryStore;
+import com.pi.coding.memory.MemoryStore;
 import com.pi.coding.modes.InteractiveCliMode;
 import com.pi.coding.modes.PrintMode;
 import com.pi.coding.modes.RpcServer;
@@ -37,6 +39,10 @@ public final class PiMain {
         Path cwd = Path.of("").toAbsolutePath().normalize();
         Path sessionFile = null;
         Path sessionDir = cwd.resolve(".pi").resolve("sessions");
+        String sharedMemEnv = System.getenv("PI_MEMORY_DIR");
+        Path sharedMemoryDir = (sharedMemEnv != null && !sharedMemEnv.isBlank())
+                ? Path.of(sharedMemEnv).toAbsolutePath().normalize()
+                : null;
         String provider = envOr("PI_PROVIDER", "openai");
         String modelId = envOr("PI_MODEL", "gpt-4o-mini");
         String baseUrl = envOr("OPENAI_BASE_URL", "https://api.openai.com/v1");
@@ -59,6 +65,7 @@ public final class PiMain {
                 case "--cwd" -> cwd = Path.of(nextArg(args, ++i, "--cwd")).toAbsolutePath().normalize();
                 case "--session" -> sessionFile = Path.of(nextArg(args, ++i, "--session"));
                 case "--session-dir" -> sessionDir = Path.of(nextArg(args, ++i, "--session-dir"));
+                case "--memory-dir" -> sharedMemoryDir = Path.of(nextArg(args, ++i, "--memory-dir")).toAbsolutePath().normalize();
                 case "--no-session" -> noSession = true;
                 case "--provider" -> provider = nextArg(args, ++i, "--provider");
                 case "--model" -> modelId = nextArg(args, ++i, "--model");
@@ -87,6 +94,7 @@ public final class PiMain {
         StreamFunction streamFn = useFaux ? createDemoFauxStream() : new OpenAiCompletionsClient();
 
         List<SkillLoader.Skill> skills = SkillLoader.loadSkills(cwd.resolve(".pi").resolve("skills"));
+        MemoryStore memoryStore = new MarkdownMemoryStore(cwd, sharedMemoryDir);
         AgentSession session = new AgentSession(
                 cwd,
                 model,
@@ -96,7 +104,8 @@ public final class PiMain {
                 List.of(),
                 skills,
                 appendSystemPrompt,
-                recoveryConfig
+                recoveryConfig,
+                memoryStore
         );
         if (thinking != ThinkingLevel.OFF) {
             session.setThinkingLevel(thinking);
@@ -153,6 +162,7 @@ public final class PiMain {
                   --cwd <dir>                Working directory
                   --session <file>           Open/resume specific JSONL session file
                   --session-dir <dir>        Directory for new session JSONL files
+                  --memory-dir <dir>         Cross-project shared memory directory (env: PI_MEMORY_DIR)
                   --no-session               Disable JSONL persistence (in-memory)
                   --provider <name>          Provider id (default: openai)
                   --model <id>               Model id (env: PI_MODEL)

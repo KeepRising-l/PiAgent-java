@@ -17,6 +17,8 @@ import com.pi.ai.util.ContextOverflow;
 import com.pi.coding.core.Extension;
 import com.pi.coding.core.SkillLoader;
 import com.pi.coding.core.SystemPromptBuilder;
+import com.pi.coding.memory.MarkdownMemoryStore;
+import com.pi.coding.memory.MemoryStore;
 import com.pi.coding.tools.CodingTools;
 
 import java.nio.file.Path;
@@ -29,7 +31,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
 /**
- * Central orchestrator wiring Agent + SessionManager + CodingTools + Extensions + Compaction + Auto-Recovery.
+ * Central orchestrator wiring Agent + SessionManager + CodingTools + MemoryStore + Extensions + Compaction + Auto-Recovery.
  * All upper modes (Interactive CLI, Print/JSON, RPC) are thin adapters over AgentSession.
  */
 public final class AgentSession {
@@ -41,6 +43,7 @@ public final class AgentSession {
     private final List<Extension> extensions;
     private final List<SkillLoader.Skill> skills;
     private final String customAppendPrompt;
+    private final MemoryStore memoryStore;
     private volatile String apiKey;
     private volatile RecoveryConfig recoveryConfig;
     private volatile boolean overflowRecoveryAttempted = false;
@@ -58,7 +61,7 @@ public final class AgentSession {
             List<SkillLoader.Skill> skills,
             String customAppendPrompt
     ) {
-        this(cwd, model, streamFn, apiKey, sessionManager, extensions, skills, customAppendPrompt, RecoveryConfig.defaults());
+        this(cwd, model, streamFn, apiKey, sessionManager, extensions, skills, customAppendPrompt, RecoveryConfig.defaults(), null);
     }
 
     public AgentSession(
@@ -72,6 +75,21 @@ public final class AgentSession {
             String customAppendPrompt,
             RecoveryConfig recoveryConfig
     ) {
+        this(cwd, model, streamFn, apiKey, sessionManager, extensions, skills, customAppendPrompt, recoveryConfig, null);
+    }
+
+    public AgentSession(
+            Path cwd,
+            Model model,
+            StreamFunction streamFn,
+            String apiKey,
+            SessionManager sessionManager,
+            List<Extension> extensions,
+            List<SkillLoader.Skill> skills,
+            String customAppendPrompt,
+            RecoveryConfig recoveryConfig,
+            MemoryStore memoryStore
+    ) {
         this.cwd = cwd.toAbsolutePath().normalize();
         this.streamFn = streamFn;
         this.apiKey = apiKey;
@@ -80,6 +98,7 @@ public final class AgentSession {
         this.skills = skills == null ? List.of() : List.copyOf(skills);
         this.customAppendPrompt = customAppendPrompt;
         this.recoveryConfig = recoveryConfig == null ? RecoveryConfig.defaults() : recoveryConfig;
+        this.memoryStore = memoryStore == null ? new MarkdownMemoryStore(this.cwd, null) : memoryStore;
 
         if (this.streamFn instanceof OpenAiCompletionsClient client) {
             client.onRetry(ev -> emit(new AgentSessionEvent.AutoRetryStart(
@@ -90,7 +109,7 @@ public final class AgentSession {
         this.agent = new Agent(model, streamFn);
         this.agent.setApiKeyResolver(provider -> this.apiKey);
 
-        List<AgentTool> allTools = new ArrayList<>(CodingTools.createCodingTools(this.cwd));
+        List<AgentTool> allTools = new ArrayList<>(CodingTools.createCodingTools(this.cwd, this.memoryStore));
         StringBuilder extPrompt = new StringBuilder();
         if (this.customAppendPrompt != null && !this.customAppendPrompt.isBlank()) {
             extPrompt.append(this.customAppendPrompt);
@@ -105,12 +124,16 @@ public final class AgentSession {
         }
         this.agent.setTools(allTools);
 
-        String systemPrompt = SystemPromptBuilder.build(this.cwd, allTools, this.skills, extPrompt.toString());
+        String systemPrompt = SystemPromptBuilder.build(this.cwd, allTools, this.skills, extPrompt.toString(), this.memoryStore);
         this.agent.setSystemPrompt(systemPrompt);
 
         wireSessionHooks();
         restoreFromSessionManager();
         this.agent.subscribe(this::onAgentEvent);
+    }
+
+    public MemoryStore memoryStore() {
+        return memoryStore;
     }
 
     public RecoveryConfig recoveryConfig() {
@@ -325,7 +348,7 @@ public final class AgentSession {
     public synchronized void newSession(SessionManager freshManager) {
         agent.reset();
         this.sessionManager = freshManager;
-        String systemPrompt = SystemPromptBuilder.build(cwd, agent.tools(), skills, customAppendPrompt);
+        String systemPrompt = SystemPromptBuilder.build(cwd, agent.tools(), skills, customAppendPrompt, memoryStore);
         agent.setSystemPrompt(systemPrompt);
     }
 
@@ -350,6 +373,8 @@ public final class AgentSession {
         state.put("thinkingLevel", agent.thinkingLevel().wireValue());
         state.put("isStreaming", agent.isStreaming());
         state.put("messageCount", agent.messages().size());
+        state.put("memoryCount", memoryStore.listAll().size());
+        state.put("sharedMemoryDir", memoryStore.sharedDir() == null ? null : memoryStore.sharedDir().toString());
         return state;
     }
 

@@ -1,6 +1,7 @@
 package com.pi.coding.modes;
 
 import com.pi.ai.stream.AssistantMessageEvent;
+import com.pi.coding.memory.MemoryEntry;
 import com.pi.coding.session.AgentSession;
 import com.pi.coding.session.AgentSessionEvent;
 import com.pi.coding.session.SessionEntry;
@@ -74,11 +75,28 @@ public final class InteractiveCliMode {
 
     private boolean handleSlashCommand(String cmd) {
         if ("/help".equals(cmd)) {
-            out.println("Commands: /state | /tree | /branch <entryId> | /compact | /exit");
+            out.println("Commands: /state | /memory | /tree | /branch <entryId> | /compact | /exit");
             return true;
         }
         if ("/state".equals(cmd)) {
             out.println(session.stateSnapshot());
+            return true;
+        }
+        if ("/memory".equals(cmd)) {
+            var store = session.memoryStore();
+            out.println("Project memory dir: " + store.projectDir());
+            if (store.sharedDir() != null) {
+                out.println("Shared memory dir:  " + store.sharedDir());
+            }
+            List<MemoryEntry> all = store.listAll();
+            if (all.isEmpty()) {
+                out.println("  (no saved memories)");
+            } else {
+                for (MemoryEntry e : all) {
+                    String tags = e.tags().isEmpty() ? "" : " [tags: " + String.join(", ", e.tags()) + "]";
+                    out.println("  [" + e.scope().wireValue() + ":" + e.id() + "] (" + e.type() + ") " + e.title() + tags);
+                }
+            }
             return true;
         }
         if ("/tree".equals(cmd)) {
