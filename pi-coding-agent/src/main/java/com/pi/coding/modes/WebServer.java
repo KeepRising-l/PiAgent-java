@@ -160,6 +160,25 @@ public final class WebServer {
         }
     }
 
+    public record PendingQuestion(
+            String questionId,
+            String toolCallId,
+            String question,
+            List<String> options,
+            long createdAt,
+            CompletableFuture<String> answer
+    ) {
+        public Map<String, Object> toWireMap() {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("questionId", questionId);
+            m.put("toolCallId", toolCallId);
+            m.put("question", question);
+            m.put("options", options);
+            m.put("createdAt", createdAt);
+            return m;
+        }
+    }
+
     private final AgentSession session;
     private final Path cwd;
     private final Path sessionDir;
@@ -169,6 +188,7 @@ public final class WebServer {
 
     private final List<SseClient> sseClients = new CopyOnWriteArrayList<>();
     private final List<Map<String, Object>> toolDiffs = new CopyOnWriteArrayList<>();
+    private final Map<String, PendingQuestion> pendingQuestions = new ConcurrentHashMap<>();
     private HttpServer server;
     private Runnable sessionUnsubscribe;
 
@@ -200,6 +220,33 @@ public final class WebServer {
             approvalGate.setEventBroadcaster(this::broadcastEvent);
         }
 
+        session.todoStore().onChange(items -> broadcastEvent(Map.of(
+                "type", "todos_updated",
+                "todos", items.stream().map(com.pi.coding.tools.TodoWriteTool.TodoItem::toMap).toList()
+        )));
+
+        session.setUserQuestionHandler((toolCallId, question, options, signal) -> {
+            String qId = "q_" + UUID.randomUUID().toString().substring(0, 8);
+            CompletableFuture<String> future = new CompletableFuture<>();
+            PendingQuestion pq = new PendingQuestion(qId, toolCallId, question, options, System.currentTimeMillis(), future);
+            pendingQuestions.put(qId, pq);
+            Runnable unreg = signal == null ? null : signal.onCancel(() -> future.complete(""));
+
+            Map<String, Object> ev = new LinkedHashMap<>();
+            ev.put("type", "user_question_required");
+            ev.putAll(pq.toWireMap());
+            broadcastEvent(ev);
+
+            try {
+                return future.get(30, TimeUnit.MINUTES);
+            } finally {
+                pendingQuestions.remove(qId);
+                if (unreg != null) {
+                    unreg.run();
+                }
+            }
+        });
+
         this.sessionUnsubscribe = session.subscribe(event -> {
             if (event instanceof AgentSessionEvent.ToolExecutionEnd te && !te.isError() && te.result() != null) {
                 recordToolDiff(te);
@@ -214,6 +261,9 @@ public final class WebServer {
         server.createContext("/api/compact", this::handleCompact);
         server.createContext("/api/config", this::handleConfig);
         server.createContext("/api/approvals/", this::handleApproval);
+        server.createContext("/api/questions/", this::handleQuestion);
+        server.createContext("/api/models", this::handleModels);
+        server.createContext("/api/model", this::handleModelSwitch);
         server.createContext("/api/sessions", this::handleSessions);
         server.createContext("/api/files", this::handleFiles);
         server.createContext("/api/file", this::handleFileRead);
@@ -229,6 +279,7 @@ public final class WebServer {
         if (approvalGate != null) {
             approvalGate.resolveAll(false);
         }
+        cancelAllQuestions();
         if (sessionUnsubscribe != null) {
             sessionUnsubscribe.run();
         }
@@ -238,6 +289,15 @@ public final class WebServer {
         sseClients.clear();
         if (server != null) {
             server.stop(0);
+        }
+    }
+
+    private void cancelAllQuestions() {
+        for (String id : List.copyOf(pendingQuestions.keySet())) {
+            PendingQuestion pq = pendingQuestions.remove(id);
+            if (pq != null) {
+                pq.answer().complete("");
+            }
         }
     }
 
@@ -303,6 +363,10 @@ public final class WebServer {
         payload.put("requireApproval", approvalGate != null && approvalGate.isEnabled());
         payload.put("messages", AgentSessionEvent.unwrapMessages(session.messages()));
         payload.put("pendingApprovals", approvalGate == null ? List.of() : approvalGate.pendingWireList());
+        payload.put("pendingQuestions", pendingQuestions.values().stream()
+                .sorted(Comparator.comparingLong(PendingQuestion::createdAt))
+                .map(PendingQuestion::toWireMap)
+                .toList());
         return payload;
     }
 
@@ -341,6 +405,7 @@ public final class WebServer {
         if (approvalGate != null) {
             approvalGate.resolveAll(false);
         }
+        cancelAllQuestions();
         session.abort();
         sendJson(ex, 200, Map.of("ok", true));
     }
@@ -368,6 +433,63 @@ public final class WebServer {
         boolean approved = Boolean.TRUE.equals(body.get("approved"));
         boolean resolved = approvalGate != null && approvalGate.resolve(id, approved);
         sendJson(ex, resolved ? 200 : 404, Map.of("ok", resolved, "approvalId", id, "approved", approved));
+    }
+
+    private void handleQuestion(HttpExchange ex) throws IOException {
+        if (handleCorsOrMethod(ex, "POST")) return;
+        String path = ex.getRequestURI().getPath();
+        String id = path.substring("/api/questions/".length());
+        Map<String, Object> body = readJsonBody(ex);
+        String answer = body.get("answer") == null ? "" : String.valueOf(body.get("answer"));
+        PendingQuestion pq = pendingQuestions.remove(id);
+        if (pq == null) {
+            sendJson(ex, 404, Map.of("ok", false, "error", "Question not found"));
+            return;
+        }
+        pq.answer().complete(answer);
+        broadcastEvent(Map.of(
+                "type", "user_question_resolved",
+                "questionId", id,
+                "toolCallId", pq.toolCallId(),
+                "answer", answer
+        ));
+        sendJson(ex, 200, Map.of("ok", true, "questionId", id, "answer", answer));
+    }
+
+    private void handleModels(HttpExchange ex) throws IOException {
+        if (handleCorsOrMethod(ex, "GET")) return;
+        sendJson(ex, 200, Map.of(
+                "current", session.model().id(),
+                "provider", session.model().provider(),
+                "baseUrl", session.model().baseUrl(),
+                "models", session.listAvailableModels()
+        ));
+    }
+
+    private void handleModelSwitch(HttpExchange ex) throws IOException {
+        if (handleCorsOrMethod(ex, "POST")) return;
+        try {
+            Map<String, Object> body = readJsonBody(ex);
+            String modelId = body.get("model") instanceof String s ? s.trim() : "";
+            String provider = body.get("provider") instanceof String s ? s : null;
+            String baseUrl = body.get("baseUrl") instanceof String s ? s : null;
+            String apiKey = body.get("apiKey") instanceof String s ? s : null;
+            var updated = session.switchModel(provider, modelId, baseUrl, apiKey);
+            broadcastEvent(Map.of(
+                    "type", "model_changed",
+                    "model", updated.id(),
+                    "provider", updated.provider(),
+                    "baseUrl", updated.baseUrl()
+            ));
+            sendJson(ex, 200, Map.of(
+                    "ok", true,
+                    "model", updated.id(),
+                    "provider", updated.provider(),
+                    "baseUrl", updated.baseUrl()
+            ));
+        } catch (Exception e) {
+            sendJson(ex, 400, Map.of("error", e.getMessage() == null ? "Invalid model" : e.getMessage()));
+        }
     }
 
     private void handleSessions(HttpExchange ex) throws IOException {

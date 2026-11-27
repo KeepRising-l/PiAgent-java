@@ -3,14 +3,20 @@ import {
   Bookmark,
   ChevronRight,
   FilePenLine,
+  FileSearch,
   FileText,
+  Globe,
+  HelpCircle,
   Info,
+  ListChecks,
+  Search,
   ShieldAlert,
   Terminal,
   Wrench,
 } from 'lucide-react';
 import {
   ApprovalItem,
+  QuestionItem,
   summarizeToolAction,
   SystemNoteItem,
   ThinkingItem,
@@ -56,6 +62,11 @@ function ToolIcon({ name }: { name: string }) {
   const cls = 'w-3.5 h-3.5 text-[#6B6860] shrink-0';
   if (name === 'read') return <FileText className={cls} strokeWidth={1.5} />;
   if (name === 'edit' || name === 'write') return <FilePenLine className={cls} strokeWidth={1.5} />;
+  if (name === 'glob') return <FileSearch className={cls} strokeWidth={1.5} />;
+  if (name === 'grep') return <Search className={cls} strokeWidth={1.5} />;
+  if (name === 'web_fetch' || name === 'web_search') return <Globe className={cls} strokeWidth={1.5} />;
+  if (name === 'todo_write') return <ListChecks className={cls} strokeWidth={1.5} />;
+  if (name === 'ask_user') return <HelpCircle className={cls} strokeWidth={1.5} />;
   if (name === 'bash') return <Terminal className={cls} strokeWidth={1.5} />;
   if (name.startsWith('memory_')) return <Bookmark className={cls} strokeWidth={1.5} />;
   return <Wrench className={cls} strokeWidth={1.5} />;
@@ -197,6 +208,80 @@ export const ApprovalBar: React.FC<{
           className="px-3.5 py-1 rounded-[7px] bg-[#D97757] hover:bg-[#C66545] text-[12.5px] font-medium text-white transition-colors cursor-pointer"
         >
           允许
+        </button>
+      </div>
+    </div>
+  );
+};
+
+export const QuestionBar: React.FC<{
+  item: QuestionItem;
+  onAnswer: (questionId: string, answer: string) => void;
+}> = ({ item, onAnswer }) => {
+  const [customText, setCustomText] = useState('');
+
+  if (item.status === 'answered') {
+    return (
+      <div className="my-1.5 px-3 py-1.5 rounded-[8px] border border-[#E5E2D9] bg-[#F5F4EF]/70 flex items-center justify-between gap-2 text-[12px] text-[#6B6860]">
+        <span className="inline-flex items-center gap-2 min-w-0">
+          <HelpCircle className="w-3.5 h-3.5 shrink-0 text-[#969187]" strokeWidth={1.5} />
+          <span className="truncate">{item.question}</span>
+        </span>
+        <span className="text-[#1F1E1D] font-medium shrink-0">已回复：{item.answer}</span>
+      </div>
+    );
+  }
+
+  const submitCustom = () => {
+    const trimmed = customText.trim();
+    if (!trimmed) return;
+    onAnswer(item.questionId, trimmed);
+    setCustomText('');
+  };
+
+  return (
+    <div className="my-2 px-3.5 py-3 rounded-[8px] border border-[#E5E2D9] bg-[#F5F4EF] space-y-2.5">
+      <div className="flex items-start gap-2">
+        <HelpCircle className="w-4 h-4 text-[#D97757] mt-0.5 shrink-0" strokeWidth={1.5} />
+        <div className="text-[13px] font-medium text-[#1F1E1D] leading-snug">{item.question}</div>
+      </div>
+
+      {item.options.length > 0 && (
+        <div className="flex flex-wrap gap-2 pl-6">
+          {item.options.map((opt) => (
+            <button
+              key={opt}
+              type="button"
+              onClick={() => onAnswer(item.questionId, opt)}
+              className="px-3 py-1 rounded-[7px] border border-[#D5D1C5] bg-[#FAF9F5] hover:border-[#D97757] hover:text-[#D97757] text-[12.5px] text-[#1F1E1D] transition-colors cursor-pointer"
+            >
+              {opt}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div className="pl-6 flex items-center gap-2">
+        <input
+          type="text"
+          value={customText}
+          onChange={(e) => setCustomText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              submitCustom();
+            }
+          }}
+          placeholder="或输入自定义回复后回车…"
+          className="flex-1 px-2.5 py-1 rounded-[7px] border border-[#E5E2D9] bg-[#FFFFFF] text-[12.5px] text-[#1F1E1D] placeholder:text-[#969187] focus:outline-none focus:border-[#D97757]"
+        />
+        <button
+          type="button"
+          onClick={submitCustom}
+          disabled={!customText.trim()}
+          className="px-3 py-1 rounded-[7px] bg-[#D97757] hover:bg-[#C66545] disabled:bg-[#E5E2D9] disabled:text-[#969187] text-[12px] font-medium text-white transition-colors cursor-pointer disabled:cursor-not-allowed"
+        >
+          确认回复
         </button>
       </div>
     </div>

@@ -5,17 +5,25 @@ import {
   MemoryItem,
   SessionSummary,
   TimelineItem,
+  TodoItem,
   ToolCallItem,
   WorkspaceState,
 } from './types';
 
 export interface BackendStateResponse extends WorkspaceState {
   messages: RawMessage[];
+  todos?: TodoItem[];
   pendingApprovals: Array<{
     approvalId: string;
     toolCallId: string;
     toolName: string;
     args: Record<string, unknown>;
+  }>;
+  pendingQuestions?: Array<{
+    questionId: string;
+    toolCallId: string;
+    question: string;
+    options: string[];
   }>;
 }
 
@@ -97,6 +105,33 @@ export async function resolveApproval(approvalId: string, approved: boolean): Pr
   });
 }
 
+export async function resolveQuestion(questionId: string, answer: string): Promise<void> {
+  await fetch(`/api/questions/${encodeURIComponent(questionId)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ answer }),
+  });
+}
+
+export async function fetchModels(): Promise<{ current: string; provider: string; baseUrl: string; models: string[] }> {
+  const res = await fetch('/api/models');
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+export async function switchModelApi(model: string): Promise<{ model: string; provider: string; baseUrl: string }> {
+  const res = await fetch('/api/model', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
 export async function updateConfig(requireApproval: boolean): Promise<void> {
   await fetch('/api/config', {
     method: 'POST',
@@ -173,7 +208,8 @@ export function parseGitDiffToEntries(
 
 export function buildTimelineFromMessages(
   messages: RawMessage[],
-  pendingApprovals: BackendStateResponse['pendingApprovals'] = []
+  pendingApprovals: BackendStateResponse['pendingApprovals'] = [],
+  pendingQuestions: NonNullable<BackendStateResponse['pendingQuestions']> = []
 ): TimelineItem[] {
   const items: TimelineItem[] = [];
   const toolIndexById = new Map<string, number>();
@@ -281,6 +317,18 @@ export function buildTimelineFromMessages(
       kind: 'approval',
       toolName: apr.toolName,
       args: apr.args,
+      status: 'pending',
+    });
+  }
+
+  for (const q of pendingQuestions) {
+    items.push({
+      id: `q-${q.questionId}`,
+      questionId: q.questionId,
+      toolCallId: q.toolCallId,
+      kind: 'question',
+      question: q.question,
+      options: q.options || [],
       status: 'pending',
     });
   }

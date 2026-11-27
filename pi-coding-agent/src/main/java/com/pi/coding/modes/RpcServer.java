@@ -111,6 +111,21 @@ public final class RpcServer {
                             "tokensBefore", res.tokensBefore()
                     )));
                 }
+                case "set_model" -> {
+                    String modelId = requireString(cmd, "model");
+                    String provider = cmd.get("provider") instanceof String s ? s : null;
+                    String baseUrl = cmd.get("baseUrl") instanceof String s ? s : null;
+                    var updated = session.switchModel(provider, modelId, baseUrl, null);
+                    writeRecord(successResponse(id, "set_model", Map.of(
+                            "model", updated.id(),
+                            "provider", updated.provider(),
+                            "baseUrl", updated.baseUrl()
+                    )));
+                }
+                case "list_models" -> writeRecord(successResponse(id, "list_models", Map.of(
+                        "current", session.model().id(),
+                        "models", session.listAvailableModels()
+                )));
                 case "new_session" -> {
                     SessionManager fresh = sessionDir == null
                             ? SessionManager.inMemory(cwd)

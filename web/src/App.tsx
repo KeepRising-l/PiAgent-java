@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
+  CheckCircle2,
+  Circle,
+  ListChecks,
   Minimize2,
   PanelLeft,
   PanelRightOpen,
@@ -14,11 +17,14 @@ import {
   fetchFileContent,
   fetchFiles,
   fetchMemories,
+  fetchModels,
   fetchSessions,
   fetchState,
   parseGitDiffToEntries,
   resolveApproval,
+  resolveQuestion,
   sendPrompt,
+  switchModelApi,
   switchSession,
   triggerCompact,
   updateConfig,
@@ -36,24 +42,33 @@ import {
 } from './demoData';
 import { MarkdownEditorial } from './components/MarkdownEditorial';
 import { MemoryModal } from './components/MemoryModal';
+import { ModelSwitcher } from './components/ModelSwitcher';
 import { RightPanel, RightTab } from './components/RightPanel';
 import { Sidebar } from './components/Sidebar';
 import {
   ApprovalBar,
+  QuestionBar,
   SystemNoteBar,
   ThinkingBlock,
   ToolCallCard,
 } from './components/TimelineBlocks';
 import {
-  countDiffStats,
   DiffEntry,
   FileNode,
   MemoryItem,
   SessionSummary,
   TerminalEntry,
   TimelineItem,
+  TodoItem,
   WorkspaceState,
 } from './types';
+
+const DEMO_MODELS = [
+  'workbuddy-ai/deepseek-v4.1-flash-sg',
+  'deepseek-v4.1-flash',
+  'claude-sonnet-4-5',
+  'gpt-4o',
+];
 
 function formatTokens(n: number): string {
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
@@ -76,6 +91,9 @@ export default function App() {
   const [terminalLogs, setTerminalLogs] = useState<TerminalEntry[]>(DEMO_TERMINAL);
   const [memories, setMemories] = useState<MemoryItem[]>(DEMO_MEMORIES);
   const [memoryModalOpen, setMemoryModalOpen] = useState(false);
+  const [models, setModels] = useState<string[]>(DEMO_MODELS);
+  const [todos, setTodos] = useState<TodoItem[]>([]);
+  const [todoExpanded, setTodoExpanded] = useState(false);
 
   const [input, setInput] = useState('');
   const [compacting, setCompacting] = useState(false);
@@ -134,14 +152,28 @@ export default function App() {
     }
   }, []);
 
+  const refreshModels = useCallback(async () => {
+    if (mode !== 'live') return;
+    try {
+      const res = await fetchModels();
+      setModels(res.models.length > 0 ? res.models : [res.current]);
+    } catch {
+      // ignore
+    }
+  }, [mode]);
+
   const connectLiveBackend = useCallback(async () => {
     try {
       const data = await fetchState();
       setMode('live');
       setState(data);
-      setTimeline(buildTimelineFromMessages(data.messages, data.pendingApprovals));
+      setTodos(data.todos || []);
+      setTimeline(buildTimelineFromMessages(data.messages, data.pendingApprovals, data.pendingQuestions || []));
       setTerminalLogs([]);
       await refreshAuxiliaryPanels();
+      fetchModels()
+        .then((res) => setModels(res.models.length > 0 ? res.models : [res.current]))
+        .catch(() => setModels([data.model]));
 
       eventSourceRef.current?.close();
       const es = new EventSource('/api/events');
@@ -424,6 +456,55 @@ export default function App() {
         return;
       }
 
+      if (type === 'user_question_required') {
+        const questionId = String(ev.questionId || '');
+        const toolCallId = String(ev.toolCallId || '');
+        const question = String(ev.question || '');
+        const options = Array.isArray(ev.options) ? ev.options.map(String) : [];
+        setTimeline((prev) => [
+          ...prev,
+          {
+            id: `q-${questionId}`,
+            questionId,
+            toolCallId,
+            kind: 'question',
+            question,
+            options,
+            status: 'pending',
+          },
+        ]);
+        return;
+      }
+
+      if (type === 'user_question_resolved') {
+        const questionId = String(ev.questionId || '');
+        const answer = String(ev.answer || '');
+        setTimeline((prev) =>
+          prev.map((it) =>
+            it.kind === 'question' && it.questionId === questionId
+              ? { ...it, status: 'answered', answer }
+              : it
+          )
+        );
+        return;
+      }
+
+      if (type === 'todos_updated') {
+        if (Array.isArray(ev.todos)) {
+          setTodos(ev.todos as TodoItem[]);
+        }
+        return;
+      }
+
+      if (type === 'model_changed') {
+        const nextModel = String(ev.model || '');
+        if (nextModel) {
+          setState((prev) => ({ ...prev, model: nextModel }));
+          setModels((prev) => (prev.includes(nextModel) ? prev : [nextModel, ...prev]));
+        }
+        return;
+      }
+
       if (type === 'agent_settled') {
         setState((prev) => ({ ...prev, isStreaming: false }));
         fetchState()
@@ -566,12 +647,91 @@ export default function App() {
     }, 550);
   };
 
+  const handleSwitchModel = async (modelId: string) => {
+    const trimmed = modelId.trim();
+    if (!trimmed) return;
+    if (mode === 'demo') {
+      setState((prev) => ({ ...prev, model: trimmed }));
+      setModels((prev) => (prev.includes(trimmed) ? prev : [trimmed, ...prev]));
+      setTimeline((prev) => [
+        ...prev,
+        {
+          id: `model-${Date.now()}`,
+          kind: 'system_note',
+          badge: '/model',
+          text: `已切换模型为 ${trimmed}`,
+          tone: 'neutral',
+        },
+      ]);
+      return;
+    }
+    try {
+      const updated = await switchModelApi(trimmed);
+      setState((prev) => ({ ...prev, model: updated.model, provider: updated.provider }));
+      setModels((prev) => (prev.includes(updated.model) ? prev : [updated.model, ...prev]));
+      setTimeline((prev) => [
+        ...prev,
+        {
+          id: `model-${Date.now()}`,
+          kind: 'system_note',
+          badge: '/model',
+          text: `已热切换模型为 ${updated.model}`,
+          tone: 'neutral',
+        },
+      ]);
+    } catch (e) {
+      setTimeline((prev) => [
+        ...prev,
+        {
+          id: `model-err-${Date.now()}`,
+          kind: 'system_note',
+          badge: '/model 失败',
+          text: e instanceof Error ? e.message : String(e),
+          tone: 'warn',
+        },
+      ]);
+    }
+  };
+
+  const handleQuestionAnswer = async (questionId: string, answer: string) => {
+    setTimeline((prev) =>
+      prev.map((it) =>
+        it.kind === 'question' && it.questionId === questionId
+          ? { ...it, status: 'answered', answer }
+          : it
+      )
+    );
+    if (mode === 'live') {
+      await resolveQuestion(questionId, answer);
+    }
+  };
+
   const handleSend = async () => {
     const trimmed = input.trim();
     if (!trimmed) return;
     setInput('');
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
+    }
+
+    // Support /model <id> directly inside the Web UI composer
+    if (trimmed === '/model' || trimmed.startsWith('/model ')) {
+      const target = trimmed.slice(6).trim();
+      if (!target) {
+        setTimeline((prev) => [
+          ...prev,
+          {
+            id: `model-info-${Date.now()}`,
+            kind: 'system_note',
+            badge: '/model',
+            text: `当前模型：${state.model}。用法：输入 /model <模型ID> 或点击下方模型名切换。`,
+            tone: 'neutral',
+          },
+        ]);
+      } else {
+        await handleSwitchModel(target);
+      }
+      return;
     }
 
     if (mode === 'demo') {
@@ -754,9 +914,15 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2">
-            <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-[6px] border border-[#E5E2D9] bg-[#F5F4EF] font-mono text-[11px] text-[#6B6860]">
-              {state.model}
-            </span>
+            <div className="hidden sm:block">
+              <ModelSwitcher
+                currentModel={state.model}
+                models={models}
+                onSelectModel={handleSwitchModel}
+                onRefreshModels={refreshModels}
+                align="bottom"
+              />
+            </div>
             {!rightOpen && (
               <button
                 type="button"
@@ -825,6 +991,15 @@ export default function App() {
                   />
                 );
               }
+              if (item.kind === 'question') {
+                return (
+                  <QuestionBar
+                    key={item.id}
+                    item={item}
+                    onAnswer={handleQuestionAnswer}
+                  />
+                );
+              }
               if (item.kind === 'system_note') {
                 return <SystemNoteBar key={item.id} item={item} />;
               }
@@ -853,6 +1028,45 @@ export default function App() {
 
         {/* Floating Bottom Composer */}
         <div className="px-5 pb-5 pt-2 shrink-0">
+          {todos.length > 0 && (
+            <div className="max-w-[760px] mx-auto mb-2 rounded-[9px] border border-[#E5E2D9] bg-[#F5F4EF] px-3 py-1.5">
+              <button
+                type="button"
+                onClick={() => setTodoExpanded((v) => !v)}
+                className="w-full flex items-center justify-between text-[12px] text-[#6B6860] hover:text-[#1F1E1D] cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <ListChecks className="w-3.5 h-3.5 text-[#D97757]" strokeWidth={1.5} />
+                  <span>任务清单</span>
+                </span>
+                <span className="font-mono text-[11px]">
+                  {todos.filter((t) => t.status === 'completed').length} / {todos.length}
+                </span>
+              </button>
+              {todoExpanded && (
+                <ul className="mt-2 pt-2 border-t border-[#E5E2D9] space-y-1 text-[12px]">
+                  {todos.map((t) => (
+                    <li key={t.id} className="flex items-center gap-2 text-[#1F1E1D]">
+                      {t.status === 'completed' ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#3D7A52] shrink-0" strokeWidth={1.5} />
+                      ) : (
+                        <Circle
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            t.status === 'in_progress' ? 'text-[#D97757]' : 'text-[#969187]'
+                          }`}
+                          strokeWidth={1.5}
+                        />
+                      )}
+                      <span className={t.status === 'completed' ? 'line-through text-[#969187]' : ''}>
+                        {t.content}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
           <div className="max-w-[760px] mx-auto rounded-[12px] bg-[#FFFFFF] border border-[#E5E2D9] focus-within:border-[#D97757] transition-colors">
             <textarea
               ref={textareaRef}
@@ -880,9 +1094,13 @@ export default function App() {
             {/* Composer Footer: Model + Context Token Bar + Send/Stop */}
             <div className="px-3.5 pb-2.5 pt-1 flex items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
-                <span className="font-mono text-[11.5px] text-[#6B6860] truncate">
-                  {state.model}
-                </span>
+                <ModelSwitcher
+                  currentModel={state.model}
+                  models={models}
+                  onSelectModel={handleSwitchModel}
+                  onRefreshModels={refreshModels}
+                  align="top"
+                />
 
                 {/* Context Token Progress Bar */}
                 <div className="flex items-center gap-2" title="当前上下文 Token 估算占用">

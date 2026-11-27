@@ -46,6 +46,23 @@ export interface AssistantMessageItem {
   errorMessage?: string;
 }
 
+export interface QuestionItem {
+  id: string;
+  questionId: string;
+  toolCallId: string;
+  kind: 'question';
+  question: string;
+  options: string[];
+  status: 'pending' | 'answered';
+  answer?: string;
+}
+
+export interface TodoItem {
+  id: string;
+  content: string;
+  status: 'pending' | 'in_progress' | 'completed' | 'cancelled';
+}
+
 export interface SystemNoteItem {
   id: string;
   kind: 'system_note';
@@ -59,6 +76,7 @@ export type TimelineItem =
   | ThinkingItem
   | ToolCallItem
   | ApprovalItem
+  | QuestionItem
   | AssistantMessageItem
   | SystemNoteItem;
 
@@ -124,6 +142,9 @@ export function summarizeToolAction(toolName: string, args: Record<string, unkno
   const cmd = typeof args.command === 'string' ? args.command : '';
   const id = typeof args.id === 'string' ? args.id : '';
   const query = typeof args.query === 'string' ? args.query : '';
+  const pattern = typeof args.pattern === 'string' ? args.pattern : '';
+  const url = typeof args.url === 'string' ? args.url : '';
+  const question = typeof args.question === 'string' ? args.question : '';
 
   switch (toolName) {
     case 'read':
@@ -132,6 +153,18 @@ export function summarizeToolAction(toolName: string, args: Record<string, unkno
       return path ? `Edit ${path}` : 'Edit file';
     case 'write':
       return path ? `Write ${path}` : 'Write file';
+    case 'glob':
+      return pattern ? `Glob ${pattern}` : 'Glob files';
+    case 'grep':
+      return pattern ? `Grep "${pattern}"${path ? ` in ${path}` : ''}` : 'Grep code';
+    case 'web_fetch':
+      return url ? `Fetch ${url.length > 52 ? url.slice(0, 52) + '…' : url}` : 'Fetch web page';
+    case 'web_search':
+      return query ? `Search "${query}"` : 'Web search';
+    case 'todo_write':
+      return 'Update task checklist';
+    case 'ask_user':
+      return question ? `Ask: ${question.length > 48 ? question.slice(0, 48) + '…' : question}` : 'Ask user';
     case 'bash':
       return cmd ? `Exec ${cmd.length > 56 ? cmd.slice(0, 56) + '…' : cmd}` : 'Exec command';
     case 'memory_save':

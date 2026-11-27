@@ -45,8 +45,10 @@ public final class SystemPromptBuilder {
             sb.append("- ").append(tool.name()).append(": ").append(tool.description()).append('\n');
         }
         sb.append("\nGuidelines:\n");
+        sb.append("- Prefer glob and grep over bash find/dir/findstr for read-only file discovery and code search.\n");
         sb.append("- Prefer read over cat/head; examine files before editing them.\n");
         sb.append("- Use edit for surgical replacements and write for new files.\n");
+        sb.append("- Use todo_write to track multi-step tasks and ask_user when requirements have key ambiguities.\n");
         sb.append("- Verify changes with bash tests or builds when appropriate.\n");
         if (isWindows) {
             sb.append("- The bash tool runs under Windows cmd.exe (use dir/findstr/type or python instead of Unix ls/grep/2>/dev/null).\n");

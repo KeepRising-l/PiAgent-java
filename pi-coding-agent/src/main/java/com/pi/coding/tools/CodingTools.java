@@ -16,15 +16,37 @@ public final class CodingTools {
     }
 
     public static List<AgentTool> createCodingTools(Path cwd) {
-        return createCodingTools(cwd, null);
+        return createCodingTools(cwd, null, null, null, null);
     }
 
     public static List<AgentTool> createCodingTools(Path cwd, MemoryStore memoryStore) {
+        return createCodingTools(cwd, memoryStore, null, null, null);
+    }
+
+    public static List<AgentTool> createCodingTools(
+            Path cwd,
+            MemoryStore memoryStore,
+            TodoWriteTool.TodoStore todoStore,
+            AskUserTool askUserTool,
+            WebSearchTool.SearchConfig searchConfig
+    ) {
         List<AgentTool> tools = new ArrayList<>();
         tools.add(new ReadTool(cwd));
+        tools.add(new GlobTool(cwd));
+        tools.add(new GrepTool(cwd));
         tools.add(new BashTool(cwd));
         tools.add(new EditTool(cwd));
         tools.add(new WriteTool(cwd));
+        tools.add(new WebFetchTool());
+        if (searchConfig != null) {
+            tools.add(new WebSearchTool(searchConfig));
+        }
+        if (todoStore != null) {
+            tools.add(new TodoWriteTool(todoStore));
+        }
+        if (askUserTool != null) {
+            tools.add(askUserTool);
+        }
         if (memoryStore != null) {
             tools.add(new MemorySaveTool(memoryStore));
             tools.add(new MemorySearchTool(memoryStore));

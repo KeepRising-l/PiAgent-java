@@ -14,25 +14,37 @@ import com.pi.ai.model.ThinkingLevel;
 import com.pi.ai.provider.OpenAiCompletionsClient;
 import com.pi.ai.stream.StreamFunction;
 import com.pi.ai.util.ContextOverflow;
+import com.pi.ai.util.PiJson;
 import com.pi.coding.core.Extension;
 import com.pi.coding.core.SkillLoader;
 import com.pi.coding.core.SystemPromptBuilder;
 import com.pi.coding.memory.MarkdownMemoryStore;
 import com.pi.coding.memory.MemoryStore;
+import com.pi.coding.tools.AskUserTool;
 import com.pi.coding.tools.CodingTools;
+import com.pi.coding.tools.TodoWriteTool;
+import com.pi.coding.tools.WebSearchTool;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
 /**
  * Central orchestrator wiring Agent + SessionManager + CodingTools + MemoryStore + Extensions + Compaction + Auto-Recovery.
- * All upper modes (Interactive CLI, Print/JSON, RPC) are thin adapters over AgentSession.
+ * All upper modes (Interactive CLI, Print/JSON, RPC, Web) are thin adapters over AgentSession.
  */
 public final class AgentSession {
 
@@ -44,6 +56,8 @@ public final class AgentSession {
     private final List<SkillLoader.Skill> skills;
     private final String customAppendPrompt;
     private final MemoryStore memoryStore;
+    private final TodoWriteTool.TodoStore todoStore = new TodoWriteTool.TodoStore();
+    private final AskUserTool askUserTool = new AskUserTool();
     private volatile String apiKey;
     private volatile RecoveryConfig recoveryConfig;
     private volatile boolean overflowRecoveryAttempted = false;
@@ -109,7 +123,10 @@ public final class AgentSession {
         this.agent = new Agent(model, streamFn);
         this.agent.setApiKeyResolver(provider -> this.apiKey);
 
-        List<AgentTool> allTools = new ArrayList<>(CodingTools.createCodingTools(this.cwd, this.memoryStore));
+        WebSearchTool.SearchConfig searchConfig = WebSearchTool.SearchConfig.fromEnvironment();
+        List<AgentTool> allTools = new ArrayList<>(CodingTools.createCodingTools(
+                this.cwd, this.memoryStore, this.todoStore, this.askUserTool, searchConfig
+        ));
         StringBuilder extPrompt = new StringBuilder();
         if (this.customAppendPrompt != null && !this.customAppendPrompt.isBlank()) {
             extPrompt.append(this.customAppendPrompt);
@@ -134,6 +151,14 @@ public final class AgentSession {
 
     public MemoryStore memoryStore() {
         return memoryStore;
+    }
+
+    public TodoWriteTool.TodoStore todoStore() {
+        return todoStore;
+    }
+
+    public void setUserQuestionHandler(AskUserTool.UserQuestionHandler handler) {
+        this.askUserTool.setHandler(handler);
     }
 
     public RecoveryConfig recoveryConfig() {
@@ -347,6 +372,7 @@ public final class AgentSession {
 
     public synchronized void newSession(SessionManager freshManager) {
         agent.reset();
+        todoStore.clear();
         this.sessionManager = freshManager;
         String systemPrompt = SystemPromptBuilder.build(cwd, agent.tools(), skills, customAppendPrompt, memoryStore);
         agent.setSystemPrompt(systemPrompt);
@@ -354,6 +380,7 @@ public final class AgentSession {
 
     public synchronized void switchSession(SessionManager targetManager) {
         agent.reset();
+        todoStore.clear();
         this.sessionManager = targetManager;
         String systemPrompt = SystemPromptBuilder.build(cwd, agent.tools(), skills, customAppendPrompt, memoryStore);
         agent.setSystemPrompt(systemPrompt);
@@ -373,6 +400,84 @@ public final class AgentSession {
         sessionManager.appendModelChange(model.provider(), model.id());
     }
 
+    /**
+     * Hot-switches the active model id (keeping current provider/baseUrl/maxTokens) and records a ModelChangeEntry.
+     */
+    public synchronized Model switchModel(String modelId) {
+        return switchModel(null, modelId, null, null);
+    }
+
+    public synchronized Model switchModel(String provider, String modelId, String baseUrl, String newApiKey) {
+        if (modelId == null || modelId.isBlank()) {
+            throw new IllegalArgumentException("Model id must not be blank");
+        }
+        Model cur = agent.model();
+        String nextProvider = (provider == null || provider.isBlank()) ? cur.provider() : provider.trim();
+        String nextBaseUrl = (baseUrl == null || baseUrl.isBlank()) ? cur.baseUrl() : baseUrl.trim();
+        if (newApiKey != null && !newApiKey.isBlank()) {
+            this.apiKey = newApiKey.trim();
+        }
+        Model next = new Model(
+                modelId.trim(),
+                modelId.trim(),
+                cur.api(),
+                nextProvider,
+                nextBaseUrl,
+                cur.reasoning(),
+                cur.contextWindow(),
+                cur.maxTokens()
+        );
+        setModel(next);
+        return next;
+    }
+
+    /**
+     * Queries OpenAI-compatible GET <baseUrl>/models (3s timeout) and merges with PI_MODELS + current model.
+     */
+    public List<String> listAvailableModels() {
+        Set<String> models = new LinkedHashSet<>();
+        Model cur = agent.model();
+        if (cur != null && cur.id() != null && !cur.id().isBlank()) {
+            models.add(cur.id());
+        }
+        String presetEnv = System.getenv("PI_MODELS");
+        if (presetEnv != null && !presetEnv.isBlank()) {
+            for (String item : presetEnv.split(",")) {
+                if (!item.isBlank()) {
+                    models.add(item.trim());
+                }
+            }
+        }
+        if (cur != null && cur.baseUrl() != null && cur.baseUrl().startsWith("http")) {
+            try {
+                String base = cur.baseUrl().replaceAll("/+$", "");
+                if (base.endsWith("/chat/completions")) {
+                    base = base.substring(0, base.length() - "/chat/completions".length());
+                }
+                HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(base + "/models"))
+                        .timeout(Duration.ofSeconds(3))
+                        .GET();
+                if (apiKey != null && !apiKey.isBlank()) {
+                    req.header("Authorization", "Bearer " + apiKey);
+                }
+                HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
+                HttpResponse<String> resp = client.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                    Map<String, Object> parsed = PiJson.parseObject(resp.body());
+                    if (parsed.get("data") instanceof List<?> data) {
+                        for (Object entry : data) {
+                            if (entry instanceof Map<?, ?> m && m.get("id") instanceof String id && !id.isBlank()) {
+                                models.add(id.trim());
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return List.copyOf(models);
+    }
+
     public void setThinkingLevel(ThinkingLevel level) {
         agent.setThinkingLevel(level);
         sessionManager.appendThinkingLevelChange(level.wireValue());
@@ -386,6 +491,7 @@ public final class AgentSession {
         state.put("cwd", cwd.toString());
         state.put("model", agent.model().id());
         state.put("provider", agent.model().provider());
+        state.put("baseUrl", agent.model().baseUrl());
         state.put("contextWindow", agent.model().contextWindow());
         state.put("estimatedTokens", estimatedTokens());
         state.put("thinkingLevel", agent.thinkingLevel().wireValue());
@@ -393,6 +499,7 @@ public final class AgentSession {
         state.put("messageCount", agent.messages().size());
         state.put("memoryCount", memoryStore.listAll().size());
         state.put("sharedMemoryDir", memoryStore.sharedDir() == null ? null : memoryStore.sharedDir().toString());
+        state.put("todos", todoStore.items().stream().map(TodoWriteTool.TodoItem::toMap).toList());
         return state;
     }
 

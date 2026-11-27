@@ -5,6 +5,7 @@ import com.pi.coding.memory.MemoryEntry;
 import com.pi.coding.session.AgentSession;
 import com.pi.coding.session.AgentSessionEvent;
 import com.pi.coding.session.SessionEntry;
+import com.pi.coding.tools.TodoWriteTool;
 
 import java.io.BufferedReader;
 import java.io.Console;
@@ -41,6 +42,30 @@ public final class InteractiveCliMode {
                 ? new BufferedReader(new InputStreamReader(System.in, fallbackCharset))
                 : null;
 
+        session.setUserQuestionHandler((toolCallId, question, options, signal) -> {
+            out.println("\n[ask_user] " + question);
+            for (int i = 0; i < options.size(); i++) {
+                out.println("  " + (i + 1) + ". " + options.get(i));
+            }
+            out.print("Your answer" + (options.isEmpty() ? ": " : " (number or text): "));
+            out.flush();
+            String ans = console != null ? console.readLine() : reader.readLine();
+            if (ans == null) {
+                return "";
+            }
+            String t = ans.trim();
+            if (!options.isEmpty()) {
+                try {
+                    int idx = Integer.parseInt(t);
+                    if (idx >= 1 && idx <= options.size()) {
+                        return options.get(idx - 1);
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            return t;
+        });
+
         while (true) {
             out.print("\npi> ");
             out.flush();
@@ -75,7 +100,43 @@ public final class InteractiveCliMode {
 
     private boolean handleSlashCommand(String cmd) {
         if ("/help".equals(cmd)) {
-            out.println("Commands: /state | /memory | /tree | /branch <entryId> | /compact | /exit");
+            out.println("Commands: /model [id|list] | /todo | /memory | /state | /tree | /branch <entryId> | /compact | /exit");
+            return true;
+        }
+        if ("/model".equals(cmd) || cmd.startsWith("/model ")) {
+            String arg = cmd.length() > 6 ? cmd.substring(6).trim() : "";
+            if (arg.isEmpty()) {
+                out.println("Current model: " + session.model().id()
+                        + " (provider=" + session.model().provider()
+                        + ", baseUrl=" + session.model().baseUrl() + ")");
+                out.println("Usage: /model <model-id>  |  /model list");
+                return true;
+            }
+            if ("list".equalsIgnoreCase(arg)) {
+                List<String> models = session.listAvailableModels();
+                out.println("Available models (" + models.size() + "):");
+                for (String m : models) {
+                    String mark = m.equals(session.model().id()) ? " <-- active" : "";
+                    out.println("  - " + m + mark);
+                }
+                return true;
+            }
+            String[] parts = arg.split("\\s+", 2);
+            String targetModel = parts[0];
+            String targetBaseUrl = parts.length > 1 ? parts[1].trim() : null;
+            var updated = session.switchModel(null, targetModel, targetBaseUrl, null);
+            out.println("Switched model to: " + updated.id() + " (baseUrl=" + updated.baseUrl() + ")");
+            return true;
+        }
+        if ("/todo".equals(cmd)) {
+            List<TodoWriteTool.TodoItem> items = session.todoStore().items();
+            if (items.isEmpty()) {
+                out.println("  (no session todos)");
+            } else {
+                for (TodoWriteTool.TodoItem item : items) {
+                    out.println("  [" + item.status() + "] " + item.content());
+                }
+            }
             return true;
         }
         if ("/state".equals(cmd)) {
